@@ -61,6 +61,14 @@
   }
 }
 
+#let _container_tag(id, role) = {
+  metadata((
+    sculta_container: true,
+    role: role,
+    sculta_id: if id != none { id } else { "" },
+  ))
+}
+
 #let doc-setup(
   format: "deck-16x9",
   theme: "slate-light",
@@ -95,6 +103,13 @@
     fill: t.ink,
   )
   set par(leading: 0.65em)
+  metadata((
+    sculta_doc_config: true,
+    format: format,
+    theme: theme,
+    min_font_pt: min_font.pt(),
+    safe_margin_pt: safe_margin.pt(),
+  ))
   body
 }
 
@@ -102,9 +117,13 @@
   pagebreak(weak: true)
   context {
     let cfg = _sculta_state.get()
-    _tag(id, "slide")
+    metadata((
+      sculta_slide: true,
+      role: "slide",
+      sculta_id: if id != none { id } else { "" },
+    ))
     if kicker != none {
-      text(size: 10pt, weight: "bold", fill: cfg.accent, tracking: 0.08em, upper(kicker))
+      text(size: 11pt, weight: "bold", fill: cfg.accent, tracking: 0.08em, upper(kicker))
       v(2pt)
     }
     if title != none {
@@ -121,7 +140,11 @@
   pagebreak(weak: true)
   context {
     let cfg = _sculta_state.get()
-    _tag(id, "section-page")
+    metadata((
+      sculta_slide: true,
+      role: "section-page",
+      sculta_id: if id != none { id } else { "" },
+    ))
     align(horizon + left)[
       #box(
         inset: (left: 16pt),
@@ -167,18 +190,19 @@
   std.stack(dir: dir, spacing: gap, ..children.pos())
 }
 
-#let card(title: none, density: "normal", id: none, body) = {
+#let card(title: none, density: "normal", height: auto, id: none, body) = {
   let pad = if density == "compact" { 10pt } else { 14pt }
   context {
     let cfg = _sculta_state.get()
-    _tag(id, "card")
     block(
       width: 100%,
+      height: height,
       inset: pad,
       radius: 6pt,
       fill: cfg.surface,
       stroke: 0.75pt + cfg.border,
     )[
+      #_container_tag(id, "card")
       #if title != none {
         text(size: 13pt, weight: "bold", fill: cfg.ink, title)
         v(6pt)
@@ -191,7 +215,6 @@
 #let metric(value, label: "", id: none) = {
   context {
     let cfg = _sculta_state.get()
-    _tag(id, "metric")
     block(
       width: 100%,
       inset: 12pt,
@@ -199,10 +222,11 @@
       fill: cfg.surface,
       stroke: 0.75pt + cfg.border,
     )[
+      #_container_tag(id, "metric")
       #text(size: 22pt, weight: "bold", fill: cfg.accent, value)
       #if label != "" {
         v(3pt)
-        text(size: 10.5pt, fill: cfg.muted, label)
+        text(size: 11pt, fill: cfg.muted, label)
       }
     ]
   }
@@ -220,7 +244,6 @@
   }
   context {
     let cfg = _sculta_state.get()
-    _tag(id, "callout")
     block(
       width: 100%,
       inset: 12pt,
@@ -228,6 +251,7 @@
       fill: cfg.accent_soft,
       stroke: (left: 3pt + accent_color, rest: 0.5pt + cfg.border),
     )[
+      #_container_tag(id, "callout")
       #if title != none {
         text(weight: "bold", fill: cfg.ink, title)
         v(4pt)
@@ -249,27 +273,31 @@
 #let table-clean(columns: auto, headers: (), rows: (), id: none) = {
   context {
     let cfg = _sculta_state.get()
-    _tag(id, "table-clean")
     let col_spec = if columns == auto and headers.len() > 0 {
       headers.map(_ => 1fr)
     } else {
       columns
     }
-    table(
-      columns: col_spec,
-      inset: 8pt,
-      stroke: 0.5pt + cfg.border,
-      fill: (_, y) => if y == 0 { cfg.accent_soft } else if calc.odd(y) { cfg.surface } else { cfg.bg },
-      ..headers.map(h => text(weight: "bold", fill: cfg.ink, h)),
-      ..rows.flatten(),
-    )
+    block(width: 100%, inset: (y: 4pt))[
+      #_container_tag(id, "table-clean")
+      #table(
+        columns: col_spec,
+        inset: 8pt,
+        stroke: 0.5pt + cfg.border,
+        fill: (_, y) => if y == 0 { cfg.accent_soft } else if calc.odd(y) { cfg.surface } else { cfg.bg },
+        ..headers.map(h => text(weight: "bold", fill: cfg.ink, h)),
+        ..rows.flatten(),
+      )
+    ]
   }
 }
 
 #let figure-ref(path, caption: none, fit: "contain", width: 100%, id: none) = {
-  _tag(id, "figure-ref")
-  figure(
-    image(path, width: width, fit: fit),
-    caption: caption,
-  )
+  block(width: 100%, inset: (y: 4pt))[
+    #_container_tag(id, "figure-ref")
+    #figure(
+      image(path, width: width, fit: fit),
+      caption: caption,
+    )
+  ]
 }

@@ -1,0 +1,459 @@
+//! Stage 1 Week 2 integration tests for the Typst Frame-tree walker and all
+//! 6 zero-ML deterministic lint checks (`OVERFLOW`, `COLLISION`, `CONTRAST`,
+//! `TYPOGRAPHY`, `ALIGNMENT`, `ASSET_INTEGRITY`).
+
+use std::process::Command;
+
+use sculta_core::mcp::ExitCode;
+use sculta_core::meta::{ScultaMeta, sidecar_path_for};
+use sculta_core::proof::{RgbaImage, encode_png};
+use sculta_doc::session::{DocSession, EvalRequest, InspectRequest};
+
+fn write_test_png(path: &std::path::Path, width: u32, height: u32, rgba: [u8; 4]) {
+    let img = RgbaImage::new_solid(width, height, rgba).expect("valid PNG image");
+    let bytes = encode_png(&img).expect("PNG encoding");
+    std::fs::write(path, bytes).expect("write test PNG");
+}
+
+#[test]
+fn clean_light_and_dark_decks_pass_with_silent_envelope_and_rich_inspect() {
+    let tmp = std::env::temp_dir().join("sculta_doc_week2_clean");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    write_test_png(&tmp.join("chart.png"), 320, 200, [37, 99, 235, 255]);
+
+    for theme in ["slate-light", "slate-dark"] {
+        let deck = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+
+#doc-setup(format: "deck-16x9", theme: "{theme}", min_font: 11pt)[
+  #slide(title: "Theme & Asset Clean Check", kicker: "Stage 1")[
+    #cols(gutter: 18pt, widths: (52%, 48%))[
+      #card(id: "summary_card", title: "Architecture")[
+        Deterministic Frame-tree checks verify geometry, WCAG contrast, typography, and assets.
+        #v(8pt)
+        #table-clean(
+          id: "metrics_table",
+          headers: ("Metric", "Target"),
+          rows: (("Eval p50", "< 30ms"), ("Schema", "< 950 tok")),
+        )
+      ]
+    ][
+      #stack(gap: 12pt)[
+        #metric("99.5%", label: "Deterministic accuracy", id: "kpi_acc")
+        #figure-ref("chart.png", width: 180pt, caption: "Clean 144 DPI figure", id: "fig_chart")
+      ]
+    ]
+  ]
+]
+"##
+        );
+
+        let pdf_path = tmp.join(format!("{theme}.pdf"));
+        let mut session = DocSession::new();
+        let res = session.eval(EvalRequest {
+            code: deck,
+            root_dir: Some(tmp.clone()),
+            out: vec![pdf_path.display().to_string()],
+            ..EvalRequest::default()
+        });
+        assert_eq!(
+            res.exit_code,
+            ExitCode::Success,
+            "theme {theme} failed: {}",
+            res.json
+        );
+        assert_eq!(res.json["ok"], true);
+        assert_eq!(res.json["summary"]["errors"], 0);
+        assert_eq!(res.json["summary"]["warnings"], 0);
+        assert!(res.json.get("errors").is_none());
+        assert!(res.json.get("warnings").is_none());
+
+        let inspected = session.inspect(InspectRequest::default()).unwrap();
+        assert_eq!(inspected["theme"], theme);
+        assert_eq!(inspected["pages"], 1);
+        assert!(!inspected["fonts"].as_array().unwrap().is_empty());
+        let containers = inspected["page_details"][0]["containers"]
+            .as_array()
+            .unwrap();
+        assert!(containers.iter().any(|c| c["id"] == "summary_card"));
+        assert!(containers.iter().any(|c| c["id"] == "kpi_acc"));
+        assert!(containers.iter().any(|c| c["id"] == "fig_chart"));
+        assert!(
+            containers
+                .iter()
+                .find(|c| c["id"] == "summary_card")
+                .unwrap()["utilization_pct"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+
+        let meta = ScultaMeta::read_from_path(&sidecar_path_for(&pdf_path)).unwrap();
+        assert!(meta.semantic_anchors.contains_key("summary_card"));
+        assert!(meta.semantic_anchors.contains_key("kpi_acc"));
+        assert!(meta.palette_tokens.contains_key("background"));
+        assert!(meta.palette_tokens.contains_key("primary_ink"));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn container_and_page_overflow_trigger_rollback_and_attribution() {
+    let mut session = DocSession::new();
+    let clean = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Baseline")[#card(id: "baseline")[Healthy slide.]]
+]
+"##;
+    assert_eq!(
+        session
+            .eval(EvalRequest {
+                code: String::from(clean),
+                ..EvalRequest::default()
+            })
+            .exit_code,
+        ExitCode::Success
+    );
+
+    let container_overflow = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Overflow Test")[
+    #card(id: "tiny_card", height: 28pt)[
+      Line one inside tiny card \
+      Line two spills past bottom \
+      Line three overflows cleanly \
+      Line four exceeds container \
+      Line five guarantees overflow
+    ]
+  ]
+]
+"##;
+    let res = session.eval(EvalRequest {
+        code: String::from(container_overflow),
+        strict: true,
+        ..EvalRequest::default()
+    });
+    assert_eq!(res.exit_code, ExitCode::StrictLintFailure);
+    assert_eq!(res.json["strict_failed"], true);
+    let errors = res.json["errors"].as_array().unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e["code"] == "OVERFLOW" && e["target"] == "tiny_card"),
+        "expected OVERFLOW on tiny_card, got: {}",
+        res.json
+    );
+    // Strict CoW rollback preserved the prior valid document.
+    assert_eq!(session.current_source(), clean);
+
+    let trim_overflow = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Trim Overflow")[
+    #place(dx: 880pt, dy: 200pt)[This text shoots straight past the right page edge.]
+  ]
+]
+"##;
+    let res2 = session.eval(EvalRequest {
+        code: String::from(trim_overflow),
+        strict: true,
+        ..EvalRequest::default()
+    });
+    assert_eq!(res2.exit_code, ExitCode::StrictLintFailure);
+    assert!(
+        res2.json["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "OVERFLOW")
+    );
+}
+
+#[test]
+fn detects_text_text_and_text_image_collisions() {
+    let tmp = std::env::temp_dir().join("sculta_doc_week2_collision");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    write_test_png(&tmp.join("box.png"), 200, 120, [255, 255, 255, 255]);
+
+    let text_overlap = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Text Collision")[
+    #place(dx: 100pt, dy: 120pt)[First overlapping text block]
+    #place(dx: 110pt, dy: 122pt)[Second overlapping text block]
+  ]
+]
+"##;
+    let mut session = DocSession::new();
+    let res = session.eval(EvalRequest {
+        code: String::from(text_overlap),
+        ..EvalRequest::default()
+    });
+    assert_eq!(res.exit_code, ExitCode::StrictLintFailure);
+    assert!(
+        res.json["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "COLLISION"),
+        "expected text-text COLLISION, got: {}",
+        res.json
+    );
+
+    let text_over_image = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Image Collision")[
+    #place(dx: 100pt, dy: 120pt)[#image("box.png", width: 200pt)]
+    #place(dx: 120pt, dy: 150pt)[Text placed directly on top of image]
+  ]
+]
+"##;
+    let res2 = session.eval(EvalRequest {
+        code: String::from(text_over_image),
+        root_dir: Some(tmp.clone()),
+        ..EvalRequest::default()
+    });
+    assert_eq!(res2.exit_code, ExitCode::StrictLintFailure);
+    assert!(
+        res2.json["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "COLLISION"),
+        "expected text-image COLLISION, got: {}",
+        res2.json
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn detects_wcag_contrast_violations_on_light_and_dark_surfaces() {
+    let mut session = DocSession::new();
+
+    let low_light = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "slate-light")[
+  #slide(title: "Low Contrast Light")[
+    #card(id: "pale_card")[
+      #text(fill: rgb("#d1d5db"))[Barely visible light gray text on white card]
+    ]
+  ]
+]
+"##;
+    let res = session.eval(EvalRequest {
+        code: String::from(low_light),
+        ..EvalRequest::default()
+    });
+    assert_eq!(res.exit_code, ExitCode::StrictLintFailure);
+    let contrast_err = res.json["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["code"] == "CONTRAST")
+        .expect("expected CONTRAST error on pale_card");
+    assert_eq!(contrast_err["target"], "pale_card");
+    assert!(contrast_err["measured"].as_f64().unwrap() < 4.5);
+
+    let low_dark = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "slate-dark")[
+  #slide(title: "Low Contrast Dark")[
+    #card(id: "dim_card")[
+      #text(fill: rgb("#334155"))[Dark slate text invisible on slate-dark surface]
+    ]
+  ]
+]
+"##;
+    let res_dark = session.eval(EvalRequest {
+        code: String::from(low_dark),
+        ..EvalRequest::default()
+    });
+    assert_eq!(res_dark.exit_code, ExitCode::StrictLintFailure);
+    assert!(
+        res_dark.json["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "CONTRAST" && e["target"] == "dim_card")
+    );
+}
+
+#[test]
+fn detects_typography_alignment_and_asset_integrity_issues() {
+    let mut session = DocSession::new();
+
+    // 1. Sub-floor 8pt deck text -> warning; 5pt anti-gaming text -> error.
+    let small_warn = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Small Font Warning")[
+    #card(id: "small_card")[#text(size: 8pt)[Small deck caption below 11pt floor.]]
+  ]
+]
+"##;
+    let warn_res = session.eval(EvalRequest {
+        code: String::from(small_warn),
+        ..EvalRequest::default()
+    });
+    assert_eq!(warn_res.exit_code, ExitCode::Success);
+    assert!(
+        warn_res.json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "TYPOGRAPHY" && w["target"] == "small_card")
+    );
+
+    let tiny_err = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Micro Text Error")[
+    #card(id: "micro_card")[#text(size: 5pt)[Unreadable micro text under 6pt.]]
+  ]
+]
+"##;
+    let err_res = session.eval(EvalRequest {
+        code: String::from(tiny_err),
+        ..EvalRequest::default()
+    });
+    assert_eq!(err_res.exit_code, ExitCode::StrictLintFailure);
+    assert!(
+        err_res.json["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "TYPOGRAPHY" && e["target"] == "micro_card")
+    );
+
+    // 2. Orphan trailing page -> TYPOGRAPHY warning.
+    let orphan = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Main Slide")[#card[Detailed first slide content.]]
+  #pagebreak()
+  Trailing orphan line.
+]
+"##;
+    let orphan_res = session.eval(EvalRequest {
+        code: String::from(orphan),
+        ..EvalRequest::default()
+    });
+    assert_eq!(orphan_res.exit_code, ExitCode::Success);
+    assert!(
+        orphan_res.json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "TYPOGRAPHY" && w["target"] == "page_2"),
+        "expected orphan page TYPOGRAPHY warning, got: {}",
+        orphan_res.json
+    );
+
+    // 3. 3pt horizontal alignment jitter between stacked cards -> ALIGNMENT warning.
+    let jitter = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Alignment Drift")[
+    #card(id: "card_top")[Aligned at left margin.]
+    #v(12pt)
+    #pad(left: 3pt)[#card(id: "card_jitter")[Shifted right by 3pt.]]
+  ]
+]
+"##;
+    let jitter_res = session.eval(EvalRequest {
+        code: String::from(jitter),
+        ..EvalRequest::default()
+    });
+    assert_eq!(jitter_res.exit_code, ExitCode::Success);
+    let align_warn = jitter_res.json["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["code"] == "ALIGNMENT")
+        .expect("expected ALIGNMENT warning");
+    assert!((align_warn["measured"].as_f64().unwrap() - 3.0).abs() <= 0.2);
+
+    // 4. Stretched aspect ratio + low effective DPI -> ASSET_INTEGRITY errors.
+    let tmp = std::env::temp_dir().join("sculta_doc_week2_assets");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    write_test_png(&tmp.join("tiny_square.png"), 32, 32, [16, 185, 129, 255]);
+
+    let bad_asset = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Asset Distortion & Low DPI")[
+    #image("tiny_square.png", width: 200pt, height: 60pt, fit: "stretch")
+  ]
+]
+"##;
+    let asset_res = session.eval(EvalRequest {
+        code: String::from(bad_asset),
+        root_dir: Some(tmp.clone()),
+        ..EvalRequest::default()
+    });
+    assert_eq!(asset_res.exit_code, ExitCode::StrictLintFailure);
+    let asset_errs: Vec<_> = asset_res.json["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["code"] == "ASSET_INTEGRITY")
+        .collect();
+    assert_eq!(
+        asset_errs.len(),
+        2,
+        "expected both aspect distortion and <48 DPI ASSET_INTEGRITY errors: {}",
+        asset_res.json
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_exits_3_on_strict_lint_failure_and_0_with_no_strict() {
+    let bin = env!("CARGO_BIN_EXE_sculta-doc");
+    let tmp = std::env::temp_dir().join("sculta_doc_week2_cli_strict");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let overflow_typ = tmp.join("overflow.typ");
+    std::fs::write(
+        &overflow_typ,
+        r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "CLI Strict Test")[
+    #card(id: "cli_tiny", height: 24pt)[Line 1 \ Line 2 \ Line 3 \ Line 4]
+  ]
+]
+"##,
+    )
+    .unwrap();
+
+    let strict_out = Command::new(bin)
+        .args(["eval", overflow_typ.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(strict_out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&strict_out.stderr);
+    assert!(stderr.contains("OVERFLOW"));
+    assert!(stderr.contains("cli_tiny"));
+
+    let nostrict_out = Command::new(bin)
+        .args(["eval", "--no-strict", overflow_typ.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(nostrict_out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&nostrict_out.stdout);
+    assert!(stdout.contains("OVERFLOW"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

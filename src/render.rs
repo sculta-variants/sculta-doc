@@ -12,6 +12,8 @@ use typst_pdf::PdfOptions;
 use typst_render::RenderOptions;
 use typst_svg::SvgOptions;
 
+use crate::frame::{ExtractedDocument, extract_document};
+
 /// Selected pages for PNG proof or SVG/PNG export.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageSelection {
@@ -169,6 +171,7 @@ pub fn render_png_proof(
 
 fn build_sidecar_meta(
     doc: &PagedDocument,
+    extracted: &ExtractedDocument,
     source: &str,
     artifact_path: &Path,
     format: &str,
@@ -195,6 +198,47 @@ fn build_sidecar_meta(
         );
     }
 
+    for page in &extracted.pages {
+        for container in &page.containers {
+            let cx = (container.bbox.x0 + container.bbox.x1) / 2.0;
+            let cy = (container.bbox.y0 + container.bbox.y1) / 2.0;
+            semantic_anchors.insert(
+                container.id.clone(),
+                SemanticAnchor {
+                    bbox: [
+                        container.bbox.x0,
+                        container.bbox.y0,
+                        container.bbox.x1,
+                        container.bbox.y1,
+                    ],
+                    center: Some([cx, cy]),
+                    ports: BTreeMap::new(),
+                },
+            );
+        }
+    }
+
+    let palette_tokens = if extracted.has_doc_setup {
+        match extracted.config.theme.as_str() {
+            "slate-dark" => BTreeMap::from([
+                (String::from("background"), String::from("#0f172a")),
+                (String::from("surface"), String::from("#1e293b")),
+                (String::from("primary_ink"), String::from("#f8fafc")),
+                (String::from("muted_ink"), String::from("#cbd5e1")),
+                (String::from("accent"), String::from("#60a5fa")),
+            ]),
+            _ => BTreeMap::from([
+                (String::from("background"), String::from("#f8fafc")),
+                (String::from("surface"), String::from("#ffffff")),
+                (String::from("primary_ink"), String::from("#0f172a")),
+                (String::from("muted_ink"), String::from("#475569")),
+                (String::from("accent"), String::from("#1d4ed8")),
+            ]),
+        }
+    } else {
+        BTreeMap::new()
+    };
+
     let artifact_name = artifact_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -213,11 +257,41 @@ fn build_sidecar_meta(
         units: String::from("pt"),
         bounds,
         semantic_anchors,
-        palette_tokens: BTreeMap::new(),
+        palette_tokens,
         safe_zones: Vec::new(),
         timing_cues: Vec::new(),
         keepouts_3d: Vec::new(),
     }
+}
+
+struct SidecarContext<'a> {
+    doc: &'a PagedDocument,
+    extracted: &'a ExtractedDocument,
+    source: &'a str,
+    emit_meta: bool,
+}
+
+fn maybe_write_sidecar(
+    ctx: &SidecarContext<'_>,
+    out_path: &Path,
+    format: &str,
+    intrinsic_px: Option<[u32; 2]>,
+    written_paths: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if !ctx.emit_meta {
+        return Ok(());
+    }
+    let meta = build_sidecar_meta(
+        ctx.doc,
+        ctx.extracted,
+        ctx.source,
+        out_path,
+        format,
+        intrinsic_px,
+    );
+    let sidecar = ScultaMeta::write_for_artifact(out_path, &meta).map_err(|e| e.to_string())?;
+    written_paths.push(sidecar);
+    Ok(())
 }
 
 fn ensure_parent_dir(path: &Path) -> Result<(), String> {
@@ -236,6 +310,7 @@ fn format_templated_path(template: &Path, page_num_1based: usize) -> PathBuf {
 /// Writes an exported artifact (`.pdf`, `.svg`, or `.png`) and optional `.sculta-meta.json`.
 pub fn write_export(
     doc: &PagedDocument,
+    extracted: Option<&ExtractedDocument>,
     source: &str,
     out_path: &Path,
     pages: Option<&str>,
@@ -248,7 +323,22 @@ pub fn write_export(
         .map(|s| s.to_ascii_lowercase())
         .ok_or_else(|| format!("missing file extension on `{}`", out_path.display()))?;
 
+    let computed_extracted;
+    let extracted_ref = match extracted {
+        Some(ext_doc) => ext_doc,
+        None => {
+            computed_extracted = extract_document(doc, None);
+            &computed_extracted
+        }
+    };
+
     let selection = parse_page_selection(pages, doc.pages().len())?;
+    let ctx = SidecarContext {
+        doc,
+        extracted: extracted_ref,
+        source,
+        emit_meta,
+    };
     let mut written_paths = Vec::new();
     let mut inline_png = None;
 
@@ -259,12 +349,7 @@ pub fn write_export(
             fs::write(out_path, bytes)
                 .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
             written_paths.push(out_path.to_path_buf());
-            if emit_meta {
-                let meta = build_sidecar_meta(doc, source, out_path, "pdf", None);
-                let sidecar =
-                    ScultaMeta::write_for_artifact(out_path, &meta).map_err(|e| e.to_string())?;
-                written_paths.push(sidecar);
-            }
+            maybe_write_sidecar(&ctx, out_path, "pdf", None, &mut written_paths)?;
         }
         "svg" => {
             let indices = resolve_indices(&selection, doc.pages().len());
@@ -280,12 +365,7 @@ pub fn write_export(
                     fs::write(&target, svg)
                         .map_err(|e| format!("failed to write `{}`: {e}", target.display()))?;
                     written_paths.push(target.clone());
-                    if emit_meta {
-                        let meta = build_sidecar_meta(doc, source, &target, "svg", None);
-                        let sidecar = ScultaMeta::write_for_artifact(&target, &meta)
-                            .map_err(|e| e.to_string())?;
-                        written_paths.push(sidecar);
-                    }
+                    maybe_write_sidecar(&ctx, &target, "svg", None, &mut written_paths)?;
                 }
             } else {
                 ensure_parent_dir(out_path)?;
@@ -293,12 +373,7 @@ pub fn write_export(
                 fs::write(out_path, svg)
                     .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
                 written_paths.push(out_path.to_path_buf());
-                if emit_meta {
-                    let meta = build_sidecar_meta(doc, source, out_path, "svg", None);
-                    let sidecar = ScultaMeta::write_for_artifact(out_path, &meta)
-                        .map_err(|e| e.to_string())?;
-                    written_paths.push(sidecar);
-                }
+                maybe_write_sidecar(&ctx, out_path, "svg", None, &mut written_paths)?;
             }
         }
         "png" => {
@@ -316,18 +391,13 @@ pub fn write_export(
                     if inline_png.is_none() {
                         inline_png = Some(png_bytes);
                     }
-                    if emit_meta {
-                        let meta = build_sidecar_meta(
-                            doc,
-                            source,
-                            &target,
-                            "png",
-                            Some([img.width, img.height]),
-                        );
-                        let sidecar = ScultaMeta::write_for_artifact(&target, &meta)
-                            .map_err(|e| e.to_string())?;
-                        written_paths.push(sidecar);
-                    }
+                    maybe_write_sidecar(
+                        &ctx,
+                        &target,
+                        "png",
+                        Some([img.width, img.height]),
+                        &mut written_paths,
+                    )?;
                 }
             } else {
                 ensure_parent_dir(out_path)?;
@@ -338,12 +408,7 @@ pub fn write_export(
                     .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
                 written_paths.push(out_path.to_path_buf());
                 inline_png = Some(png_bytes);
-                if emit_meta {
-                    let meta = build_sidecar_meta(doc, source, out_path, "png", intrinsic_px);
-                    let sidecar = ScultaMeta::write_for_artifact(out_path, &meta)
-                        .map_err(|e| e.to_string())?;
-                    written_paths.push(sidecar);
-                }
+                maybe_write_sidecar(&ctx, out_path, "png", intrinsic_px, &mut written_paths)?;
             }
         }
         other => {

@@ -54,6 +54,8 @@ pub fn embedded_font_count() -> usize {
 pub struct CompileOutput {
     /// Compiled paged document ready for Frame inspection and export.
     pub document: PagedDocument,
+    /// Main Typst source used to resolve span line numbers.
+    pub main_source: Source,
     /// Compiler warnings formatted as diagnostic strings.
     pub warnings: Vec<String>,
     /// Compilation duration in milliseconds.
@@ -105,7 +107,7 @@ impl ScultaWorld {
     }
 
     fn resolve_project_path(&self, id: FileId) -> FileResult<PathBuf> {
-        if matches!(id.root(), VirtualRoot::Package(_)) {
+        if matches!(id.root(), VirtualRoot::Package(_)) && !Self::is_sculta_doc_package(id) {
             return Err(FileError::Package(typst::diag::PackageError::Other(Some(
                 typst::ecow::eco_format!("external packages are disabled in closed-world mode"),
             ))));
@@ -169,11 +171,11 @@ impl World for ScultaWorld {
             return Ok(Bytes::from_string(self.main_source.text().to_owned()));
         }
         if Self::is_sculta_doc_package(id) {
-            return match id.vpath().get_without_slash() {
-                "typst.toml" => Ok(Bytes::from_string(STDLIB_MANIFEST)),
-                "lib.typ" => Ok(Bytes::from_string(STDLIB_SRC)),
-                other => Err(FileError::NotFound(PathBuf::from(other))),
-            };
+            match id.vpath().get_without_slash() {
+                "typst.toml" => return Ok(Bytes::from_string(STDLIB_MANIFEST)),
+                "lib.typ" => return Ok(Bytes::from_string(STDLIB_SRC)),
+                _ => {}
+            }
         }
 
         let path = self.resolve_project_path(id)?;
@@ -215,6 +217,7 @@ pub fn compile_source(source: &str, root_dir: Option<&Path>) -> Result<CompileOu
             let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             Ok(CompileOutput {
                 document,
+                main_source: world.main_source,
                 warnings,
                 elapsed_ms,
             })

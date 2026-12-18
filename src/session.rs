@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use sculta_core::lint::{Diagnostic, DiagnosticCode, LintReport, Location, Severity};
+use sculta_core::lint::LintReport;
 use sculta_core::mcp::ExitCode;
 use sculta_core::proof::DEFAULT_PROOF_SIZE_PX;
 use sculta_core::tx::{TxAction, TxError, TxStack, TxStatus};
@@ -10,6 +10,8 @@ use serde_json::{Map, Value, json};
 use typst_layout::PagedDocument;
 
 use crate::TOOL_NAME;
+use crate::frame::{ExtractedDocument, extract_document};
+use crate::lint::lint_document;
 use crate::render::write_export;
 use crate::world::{compile_source, embedded_font_count};
 
@@ -118,6 +120,7 @@ pub struct ExportOutcome {
 struct CompiledCache {
     source: String,
     document: PagedDocument,
+    extracted: ExtractedDocument,
     warnings: Vec<String>,
     elapsed_ms: u64,
 }
@@ -161,7 +164,7 @@ impl DocSession {
         &self.tx.state().source
     }
 
-    /// Evaluates Typst source against CoW state, runs baseline structural lints,
+    /// Evaluates Typst source against CoW state, runs Frame-tree deterministic lints,
     /// and optionally writes requested outputs.
     pub fn eval(&mut self, req: EvalRequest) -> EvalOutcome {
         let mut compiled_slot: Option<CompiledCache> = None;
@@ -175,10 +178,12 @@ impl DocSession {
 
             let compiled = compile_source(&state.source, state.root_dir.as_deref())
                 .map_err(EvalInternalError::Compile)?;
+            let extracted = extract_document(&compiled.document, Some(&compiled.main_source));
 
             let report = if req.lint {
-                build_baseline_lint_report(
+                lint_document(
                     &compiled.document,
+                    &extracted,
                     &compiled.warnings,
                     req.strict,
                     compiled.elapsed_ms,
@@ -190,6 +195,7 @@ impl DocSession {
             let cache_entry = CompiledCache {
                 source: state.source.clone(),
                 document: compiled.document,
+                extracted,
                 warnings: compiled.warnings,
                 elapsed_ms: compiled.elapsed_ms,
             };
@@ -224,6 +230,7 @@ impl DocSession {
                     let out_path = PathBuf::from(out_str);
                     match write_export(
                         &cache_entry.document,
+                        Some(&cache_entry.extracted),
                         &cache_entry.source,
                         &out_path,
                         req.pages.as_deref(),
@@ -312,31 +319,118 @@ impl DocSession {
         let cache = self.ensure_compiled()?;
         let page_count = cache.document.pages().len();
         let mut page_dims = Vec::with_capacity(page_count);
-        for (idx, page) in cache.document.pages().iter().enumerate() {
-            let page_num = u32::try_from(idx + 1).unwrap_or(u32::MAX);
-            if req.page.is_some_and(|wanted| wanted != page_num) {
+        let mut page_details = Vec::with_capacity(page_count);
+        let format = cache.extracted.config.format.clone();
+        let dpi_floor = match format.as_str() {
+            "letter" | "a4" | "poster-a1" => 144.0,
+            _ => 96.0,
+        };
+
+        for page in &cache.extracted.pages {
+            if req.page.is_some_and(|wanted| wanted != page.page) {
                 continue;
             }
             page_dims.push(json!({
-                "page": page_num,
-                "width_pt": page.frame.width().to_pt(),
-                "height_pt": page.frame.height().to_pt(),
+                "page": page.page,
+                "width_pt": page.width_pt,
+                "height_pt": page.height_pt,
+            }));
+
+            let containers: Vec<Value> = page
+                .containers
+                .iter()
+                .filter(|c| req.target.as_deref().is_none_or(|t| c.id == t))
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "role": c.role,
+                        "bbox": [round_1(c.bbox.x0), round_1(c.bbox.y0), round_1(c.bbox.x1), round_1(c.bbox.y1)],
+                        "utilization_pct": round_1(c.utilization_pct),
+                    })
+                })
+                .collect();
+
+            let assets: Vec<Value> = page
+                .images
+                .iter()
+                .filter(|img| {
+                    req.target
+                        .as_deref()
+                        .is_none_or(|t| img.container_id.as_deref() == Some(t))
+                })
+                .map(|img| {
+                    let rw = img.bbox.width();
+                    let rh = img.bbox.height();
+                    let eff_dpi = if img.is_raster && rw > 0.0 && rh > 0.0 {
+                        Some(round_1(
+                            (img.intrinsic_w / (rw / 72.0)).min(img.intrinsic_h / (rh / 72.0)),
+                        ))
+                    } else {
+                        None
+                    };
+                    let aspect_dist_pct = if img.intrinsic_w > 0.0
+                        && img.intrinsic_h > 0.0
+                        && rw > 0.0
+                        && rh > 0.0
+                    {
+                        let iar = img.intrinsic_w / img.intrinsic_h;
+                        let rar = rw / rh;
+                        round_1(((iar - rar).abs() / iar) * 100.0)
+                    } else {
+                        0.0
+                    };
+                    json!({
+                        "id": img.id,
+                        "container_id": img.container_id,
+                        "bbox": [round_1(img.bbox.x0), round_1(img.bbox.y0), round_1(img.bbox.x1), round_1(img.bbox.y1)],
+                        "intrinsic_px": [img.intrinsic_w, img.intrinsic_h],
+                        "is_raster": img.is_raster,
+                        "effective_dpi": eff_dpi,
+                        "dpi_floor": dpi_floor,
+                        "aspect_distortion_pct": aspect_dist_pct,
+                    })
+                })
+                .collect();
+
+            page_details.push(json!({
+                "page": page.page,
+                "width_pt": round_1(page.width_pt),
+                "height_pt": round_1(page.height_pt),
+                "whitespace_ratio": (page.whitespace_ratio * 1000.0).round() / 1000.0,
+                "min_font_pt": page.min_font_pt.map(round_1),
+                "containers": containers,
+                "assets": assets,
             }));
         }
+
+        let used_fonts: Vec<Value> = cache
+            .extracted
+            .fonts
+            .iter()
+            .map(|f| Value::String(f.clone()))
+            .collect();
 
         let mut out = Map::new();
         out.insert(String::from("ok"), Value::Bool(true));
         out.insert(String::from("tool"), Value::String(String::from(TOOL_NAME)));
         out.insert(String::from("revision"), json!(revision));
+        out.insert(String::from("format"), Value::String(format));
+        out.insert(
+            String::from("theme"),
+            Value::String(cache.extracted.config.theme.clone()),
+        );
         out.insert(String::from("pages"), json!(page_count));
         out.insert(String::from("page_sizes"), Value::Array(page_dims));
+        out.insert(String::from("page_details"), Value::Array(page_details));
+        out.insert(String::from("fonts"), Value::Array(used_fonts));
         out.insert(String::from("embedded_fonts"), json!(embedded_font_count()));
         if let Some(target) = req.target {
             out.insert(String::from("target"), Value::String(target));
         }
         if req.lint {
-            let report = build_baseline_lint_report(
+            let report = lint_document(
                 &cache.document,
+                &cache.extracted,
                 &cache.warnings,
                 false,
                 cache.elapsed_ms,
@@ -373,6 +467,7 @@ impl DocSession {
             let path = PathBuf::from(path_str);
             let artifact = write_export(
                 &cache.document,
+                Some(&cache.extracted),
                 &cache.source,
                 &path,
                 req.pages.as_deref(),
@@ -412,9 +507,11 @@ impl DocSession {
         if needs_compile {
             let compiled = compile_source(&active_source, active_root.as_deref())
                 .map_err(|errs| errs.join("; "))?;
+            let extracted = extract_document(&compiled.document, Some(&compiled.main_source));
             self.cache = Some(CompiledCache {
                 source: active_source,
                 document: compiled.document,
+                extracted,
                 warnings: compiled.warnings,
                 elapsed_ms: compiled.elapsed_ms,
             });
@@ -426,84 +523,8 @@ impl DocSession {
     }
 }
 
-fn build_baseline_lint_report(
-    doc: &PagedDocument,
-    compiler_warnings: &[String],
-    strict: bool,
-    elapsed_ms: u64,
-) -> LintReport {
-    let mut diagnostics = Vec::new();
-
-    if doc.pages().is_empty() {
-        diagnostics.push(Diagnostic {
-            code: DiagnosticCode::Overflow,
-            severity: Severity::Error,
-            target: None,
-            location: None,
-            message: String::from("Compiled document produced 0 pages."),
-            measured: Some(0.0),
-            limit: Some(1.0),
-            hint: Some(String::from(
-                "Add at least one #slide[...] or content block.",
-            )),
-        });
-    }
-
-    for (idx, page) in doc.pages().iter().enumerate() {
-        let w = page.frame.width().to_pt();
-        let h = page.frame.height().to_pt();
-        if w < 16.0 || h < 16.0 {
-            let page_num = u32::try_from(idx + 1).unwrap_or(u32::MAX);
-            diagnostics.push(Diagnostic {
-                code: DiagnosticCode::Clipping,
-                severity: Severity::Error,
-                target: Some(format!("page_{page_num}")),
-                location: Some(Location {
-                    page: Some(page_num),
-                    line: None,
-                    bbox: Some([0.0, 0.0, w, h]),
-                }),
-                message: format!(
-                    "Page {page_num} dimensions ({w:.1}x{h:.1}pt) are below 16pt floor."
-                ),
-                measured: Some(w.min(h)),
-                limit: Some(16.0),
-                hint: Some(String::from(
-                    "Use #doc-setup(format: \"deck-16x9\") or valid page size.",
-                )),
-            });
-        }
-    }
-
-    for warning in compiler_warnings {
-        diagnostics.push(Diagnostic {
-            code: DiagnosticCode::Typography,
-            severity: Severity::Warning,
-            target: None,
-            location: None,
-            message: warning.clone(),
-            measured: None,
-            limit: None,
-            hint: None,
-        });
-    }
-
-    let mut report = LintReport::from_diagnostics(TOOL_NAME, strict, Some(elapsed_ms), diagnostics);
-    if !doc.pages().is_empty() {
-        report
-            .metrics
-            .insert(String::from("pages"), json!(doc.pages().len()));
-        let first = &doc.pages()[0];
-        report.metrics.insert(
-            String::from("page_width_pt"),
-            json!(first.frame.width().to_pt()),
-        );
-        report.metrics.insert(
-            String::from("page_height_pt"),
-            json!(first.frame.height().to_pt()),
-        );
-    }
-    report
+fn round_1(val: f64) -> f64 {
+    (val * 10.0).round() / 10.0
 }
 
 fn topic_reference(topic: &str) -> Value {
@@ -518,12 +539,12 @@ fn topic_reference(topic: &str) -> Value {
                 "cols(gutter: 18pt, widths: auto)[...]",
                 "grid(columns: 2, gutter: 14pt)[...]",
                 "stack(gap: 12pt)[...]",
-                "card(title:, density: \"normal\"|\"compact\", id:)[body]",
+                "card(title:, density: \"normal\"|\"compact\", height: auto, id:)[body]",
                 "metric(value, label:, id:)",
-                "callout(tone: \"info\"|\"warn\"|\"danger\"|\"success\", title:)[body]",
+                "callout(tone: \"info\"|\"warn\"|\"danger\"|\"success\", title:, id:)[body]",
                 "comparison(left-title:, right-title:)[left][right]",
-                "table-clean(columns: auto, headers: (), rows: ())",
-                "figure-ref(path, caption:, fit: \"contain\", width: 100%)"
+                "table-clean(columns: auto, headers: (), rows: (), id:)",
+                "figure-ref(path, caption:, fit: \"contain\", width: 100%, id:)"
             ]
         }),
         "themes" => json!({
@@ -545,14 +566,20 @@ fn topic_reference(topic: &str) -> Value {
         }),
         "lints" => json!({
             "topic": "lints",
-            "week1_checks": ["empty_document", "min_page_bounds", "typst_warnings"],
-            "week2_frame_checks": ["OVERFLOW", "COLLISION", "CONTRAST", "TYPOGRAPHY", "ALIGNMENT", "ASSET_INTEGRITY"]
+            "checks": {
+                "OVERFLOW": "Error if text/image/shape exceeds page trim, safe margin, or owning container bounds by > 0.5pt.",
+                "COLLISION": "Error if non-nested text-text, text-image, or text-stroke intersections exceed 1.0pt^2.",
+                "CONTRAST": "Error if WCAG 2.1 luminance contrast ratio over z-ordered background falls below 4.5:1 (3.0:1 large/bold).",
+                "TYPOGRAPHY": "Warning below format font floor (11pt deck, 8.5pt letter/a4, 14pt poster-a1), < 18% whitespace, or empty trailing page; error < 6pt.",
+                "ALIGNMENT": "Warning if sibling containers on the same page exhibit 1.0..5.0pt horizontal/vertical edge jitter.",
+                "ASSET_INTEGRITY": "Error if aspect distortion > 2% or effective raster DPI < 48; warning below 96 DPI (deck) or 144 DPI (print)."
+            }
         }),
         "sidecars" => json!({
             "topic": "sidecars",
             "schema_version": sculta_core::meta::SCHEMA_VERSION,
             "suffix": sculta_core::meta::SIDECAR_SUFFIX,
-            "behavior": "Every .pdf/.svg/.png export emits <artifact>.sculta-meta.json with bounds, page anchors, and SHA-256 source provenance when emit_meta=true."
+            "behavior": "Every .pdf/.svg/.png export emits <artifact>.sculta-meta.json with bounds, page & container anchors, theme palette_tokens, and SHA-256 provenance when emit_meta=true."
         }),
         other => json!({
             "ok": false,

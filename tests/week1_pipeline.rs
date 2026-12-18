@@ -95,7 +95,9 @@ fn compiles_stdlib_deck_and_exports_all_formats_with_sidecars() {
         meta.producer.source_sha256,
         sha256_hex(SAMPLE_DECK.as_bytes())
     );
-    assert_eq!(meta.semantic_anchors.len(), 2);
+    assert!(meta.semantic_anchors.contains_key("page_1"));
+    assert!(meta.semantic_anchors.contains_key("page_2"));
+    assert!(meta.semantic_anchors.len() >= 8);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
