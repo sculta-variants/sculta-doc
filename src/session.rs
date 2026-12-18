@@ -1,9 +1,13 @@
 //! Stateful CoW document session backing both CLI commands and MCP tools.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
-use sculta_core::lint::LintReport;
+use sculta_core::lint::{Diagnostic, DiagnosticCode, LintReport, Location, Severity};
 use sculta_core::mcp::ExitCode;
+use sculta_core::meta::{
+    ScultaMeta, VersionLockEntry, VersionLockFile, sha256_hex, sidecar_path_for,
+};
 use sculta_core::proof::DEFAULT_PROOF_SIZE_PX;
 use sculta_core::tx::{TxAction, TxError, TxStack, TxStatus};
 use serde_json::{Map, Value, json};
@@ -11,9 +15,15 @@ use typst_layout::PagedDocument;
 
 use crate::TOOL_NAME;
 use crate::frame::{ExtractedDocument, extract_document};
-use crate::lint::lint_document;
-use crate::render::write_export;
-use crate::world::{compile_source, embedded_font_count};
+use crate::lint::{LintContext, lint_document_with_context};
+use crate::render::{ExportProvenance, write_export_with_provenance};
+use crate::world::{
+    CompileOptions, compile_source_with_options, compute_assets_digest, current_utc_date,
+    embedded_font_count, embedded_font_families, format_iso_date, parse_iso_date,
+    resolve_contained_path,
+};
+
+const DEFAULT_MCP_LOCKFILE: &str = "sculta-doc.lock.json";
 
 /// Copy-on-write document state managed inside [`TxStack`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -22,6 +32,10 @@ pub struct DocState {
     pub source: String,
     /// Optional project root directory for local image/source includes.
     pub root_dir: Option<PathBuf>,
+    /// Optional explicit path to the `.sculta-lock.json` version lockfile.
+    pub lock_path: Option<PathBuf>,
+    /// Optional explicit ISO date (`YYYY-MM-DD`) override for drafts.
+    pub date_override: Option<String>,
 }
 
 /// Request arguments for [`DocSession::eval`].
@@ -29,8 +43,12 @@ pub struct DocState {
 pub struct EvalRequest {
     /// Typst source code to evaluate.
     pub code: String,
-    /// Optional root directory for resolving relative asset paths.
+    /// Optional root directory for resolving relative asset paths and includes.
     pub root_dir: Option<PathBuf>,
+    /// Optional ISO date (`YYYY-MM-DD`) override for drafts.
+    pub date: Option<String>,
+    /// Optional explicit version lockfile path.
+    pub lock_path: Option<PathBuf>,
     /// Roll back state atomically on eval or strict lint errors (default `true`).
     pub strict: bool,
     /// Run deterministic lints (default `true`).
@@ -48,6 +66,8 @@ impl Default for EvalRequest {
         Self {
             code: String::new(),
             root_dir: None,
+            date: None,
+            lock_path: None,
             strict: true,
             lint: true,
             out: Vec::new(),
@@ -79,7 +99,7 @@ pub struct InspectRequest {
     pub page: Option<u32>,
     /// Optional semantic element target tag.
     pub target: Option<String>,
-    /// Lazy grammar/stdlib reference topic (`primitives | themes | layouts | lints | sidecars`).
+    /// Lazy grammar/stdlib reference topic (`primitives | themes | layouts | lints | sidecars | versioning`).
     pub topic: Option<String>,
 }
 
@@ -119,10 +139,18 @@ pub struct ExportOutcome {
 #[derive(Debug, Clone)]
 struct CompiledCache {
     source: String,
+    root_dir: Option<PathBuf>,
+    lock_path: Option<PathBuf>,
+    date_override: Option<String>,
     document: PagedDocument,
     extracted: ExtractedDocument,
     warnings: Vec<String>,
     elapsed_ms: u64,
+    resolved_date: String,
+    source_sha256: String,
+    assets_sha256: Option<String>,
+    finalized: bool,
+    accessed_assets: BTreeMap<String, String>,
 }
 
 enum EvalInternalError {
@@ -130,10 +158,11 @@ enum EvalInternalError {
     StrictLint(Box<LintReport>),
 }
 
-/// Session holding CoW Typst state and cached compiled document.
+/// Session holding CoW Typst state, cached compiled document, and version lockfile state.
 pub struct DocSession {
     tx: TxStack<DocState>,
     cache: Option<CompiledCache>,
+    lock_cache: VersionLockFile,
 }
 
 impl Default for DocSession {
@@ -143,13 +172,32 @@ impl Default for DocSession {
 }
 
 impl DocSession {
-    /// Creates an empty session.
+    /// Creates an empty session with no root jail.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_root(None)
+    }
+
+    /// Creates an empty session configured with an optional asset/include `root_dir`.
+    #[must_use]
+    pub fn with_root(root_dir: Option<PathBuf>) -> Self {
+        let initial = DocState {
+            source: String::new(),
+            root_dir,
+            lock_path: None,
+            date_override: None,
+        };
         Self {
-            tx: TxStack::new(DocState::default()),
+            tx: TxStack::new(initial),
             cache: None,
+            lock_cache: VersionLockFile::new(TOOL_NAME),
         }
+    }
+
+    /// Returns the configured project root directory, if any.
+    #[must_use]
+    pub fn root_dir(&self) -> Option<&Path> {
+        self.tx.state().root_dir.as_deref()
     }
 
     /// Returns the current transaction revision number.
@@ -164,40 +212,141 @@ impl DocSession {
         &self.tx.state().source
     }
 
+    fn effective_lock_path(state: &DocState) -> Option<PathBuf> {
+        state.lock_path.clone().or_else(|| {
+            state
+                .root_dir
+                .as_ref()
+                .map(|r| r.join(DEFAULT_MCP_LOCKFILE))
+        })
+    }
+
+    fn load_lock_file(
+        lock_path: Option<&Path>,
+        fallback: &VersionLockFile,
+    ) -> Result<VersionLockFile, String> {
+        match lock_path {
+            Some(path) if path.exists() => {
+                VersionLockFile::read_from_path(path).map_err(|e| format!("{e}"))
+            }
+            Some(_) => Ok(VersionLockFile::new(TOOL_NAME)),
+            None => Ok(fallback.clone()),
+        }
+    }
+
+    fn compile_and_extract(
+        state: &DocState,
+        lock_file: &VersionLockFile,
+    ) -> Result<CompiledCache, Vec<String>> {
+        let initial_today = match state.date_override.as_deref() {
+            Some(raw) => parse_iso_date(raw).map_err(|e| vec![e])?,
+            None => current_utc_date(),
+        };
+
+        let compiled_pass1 = compile_source_with_options(
+            &state.source,
+            &CompileOptions {
+                root_dir: state.root_dir.as_deref(),
+                today: Some(initial_today),
+            },
+        )?;
+        let extracted_pass1 =
+            extract_document(&compiled_pass1.document, Some(&compiled_pass1.main_source));
+
+        let locked_entry = extracted_pass1
+            .config
+            .version
+            .as_deref()
+            .and_then(|v| lock_file.versions.get(v));
+
+        let pinned_today = if let Some(entry) = locked_entry {
+            parse_iso_date(&entry.date).ok()
+        } else if let Some(cfg_date) = extracted_pass1.config.date.as_deref() {
+            parse_iso_date(cfg_date).ok()
+        } else {
+            None
+        };
+
+        let (compiled, extracted) = if let Some(target_dt) = pinned_today
+            && target_dt != initial_today
+        {
+            let second = compile_source_with_options(
+                &state.source,
+                &CompileOptions {
+                    root_dir: state.root_dir.as_deref(),
+                    today: Some(target_dt),
+                },
+            )?;
+            let ext2 = extract_document(&second.document, Some(&second.main_source));
+            (second, ext2)
+        } else {
+            (compiled_pass1, extracted_pass1)
+        };
+
+        let resolved_date = format_iso_date(compiled.resolved_date);
+        let source_sha256 = sha256_hex(state.source.as_bytes());
+        let assets_sha256 = compute_assets_digest(&compiled.accessed_assets);
+        let finalized = locked_entry.is_some();
+
+        Ok(CompiledCache {
+            source: state.source.clone(),
+            root_dir: state.root_dir.clone(),
+            lock_path: state.lock_path.clone(),
+            date_override: state.date_override.clone(),
+            document: compiled.document,
+            extracted,
+            warnings: compiled.warnings,
+            elapsed_ms: compiled.elapsed_ms,
+            resolved_date,
+            source_sha256,
+            assets_sha256,
+            finalized,
+            accessed_assets: compiled.accessed_assets,
+        })
+    }
+
     /// Evaluates Typst source against CoW state, runs Frame-tree deterministic lints,
     /// and optionally writes requested outputs.
     pub fn eval(&mut self, req: EvalRequest) -> EvalOutcome {
         let mut compiled_slot: Option<CompiledCache> = None;
         let mut report_slot: Option<LintReport> = None;
+        let lock_cache_snapshot = self.lock_cache.clone();
 
         let apply_res = self.tx.apply(req.strict, |state| {
             state.source = req.code.clone();
             if req.root_dir.is_some() {
                 state.root_dir = req.root_dir.clone();
             }
+            if req.lock_path.is_some() {
+                state.lock_path = req.lock_path.clone();
+            }
+            state.date_override = req.date.clone();
 
-            let compiled = compile_source(&state.source, state.root_dir.as_deref())
-                .map_err(EvalInternalError::Compile)?;
-            let extracted = extract_document(&compiled.document, Some(&compiled.main_source));
+            let lock_path = Self::effective_lock_path(state);
+            let lock_file = Self::load_lock_file(lock_path.as_deref(), &lock_cache_snapshot)
+                .map_err(|e| EvalInternalError::Compile(vec![e]))?;
+
+            let cache_entry =
+                Self::compile_and_extract(state, &lock_file).map_err(EvalInternalError::Compile)?;
+
+            let lint_ctx = LintContext {
+                root_dir: state.root_dir.as_deref(),
+                source_sha256: &cache_entry.source_sha256,
+                assets_sha256: cache_entry.assets_sha256.as_deref(),
+                lock_file: Some(&lock_file),
+            };
 
             let report = if req.lint {
-                lint_document(
-                    &compiled.document,
-                    &extracted,
-                    &compiled.warnings,
+                lint_document_with_context(
+                    &cache_entry.document,
+                    &cache_entry.extracted,
+                    &cache_entry.warnings,
                     req.strict,
-                    compiled.elapsed_ms,
+                    cache_entry.elapsed_ms,
+                    &lint_ctx,
                 )
             } else {
                 LintReport::clean(TOOL_NAME)
-            };
-
-            let cache_entry = CompiledCache {
-                source: state.source.clone(),
-                document: compiled.document,
-                extracted,
-                warnings: compiled.warnings,
-                elapsed_ms: compiled.elapsed_ms,
             };
 
             if req.strict && report.has_errors() {
@@ -225,13 +374,18 @@ impl DocSession {
                 let report = report_slot.unwrap_or_else(|| LintReport::clean(TOOL_NAME));
                 let mut written_paths = Vec::new();
                 let mut inline_pngs = Vec::new();
+                let prov = ExportProvenance {
+                    source_sha256: &cache_entry.source_sha256,
+                    resolved_date: &cache_entry.resolved_date,
+                    finalized: cache_entry.finalized,
+                };
 
                 for out_str in &req.out {
                     let out_path = PathBuf::from(out_str);
-                    match write_export(
+                    match write_export_with_provenance(
                         &cache_entry.document,
                         Some(&cache_entry.extracted),
-                        &cache_entry.source,
+                        &prov,
                         &out_path,
                         req.pages.as_deref(),
                         req.size,
@@ -298,6 +452,197 @@ impl DocSession {
         }
     }
 
+    /// Finalizes the active clean document version inside the version lockfile (`.sculta-lock.json`).
+    ///
+    /// Prevents unbumped source or referenced-asset edits and locks `datetime.today()` + PDF metadata
+    /// timestamps for byte-identical rebuilds.
+    pub fn finalize(
+        &mut self,
+        version_override: Option<String>,
+        date_override: Option<String>,
+        lock_path_override: Option<PathBuf>,
+    ) -> Result<Value, (ExitCode, Value)> {
+        if self.tx.state().source.trim().is_empty() {
+            return Err((
+                ExitCode::EvalError,
+                json!({
+                    "ok": false,
+                    "tool": TOOL_NAME,
+                    "error": "No active document to finalize; run eval first."
+                }),
+            ));
+        }
+
+        if let Some(ref lp) = lock_path_override {
+            self.tx.state_mut().lock_path = Some(lp.clone());
+            self.cache = None;
+        }
+
+        let state_snapshot = self.tx.state().clone();
+        let disk_lock_path =
+            lock_path_override.or_else(|| Self::effective_lock_path(&state_snapshot));
+
+        let mut lock_file = Self::load_lock_file(disk_lock_path.as_deref(), &self.lock_cache)
+            .map_err(|err| {
+                (
+                    ExitCode::CliIoError,
+                    json!({ "ok": false, "tool": TOOL_NAME, "error": err }),
+                )
+            })?;
+
+        let cache = self.ensure_compiled_with_lock(&lock_file).map_err(|err| {
+            (
+                ExitCode::EvalError,
+                json!({ "ok": false, "tool": TOOL_NAME, "error": err }),
+            )
+        })?;
+
+        let lint_ctx = LintContext {
+            root_dir: state_snapshot.root_dir.as_deref(),
+            source_sha256: &cache.source_sha256,
+            assets_sha256: cache.assets_sha256.as_deref(),
+            lock_file: Some(&lock_file),
+        };
+        let lint_report = lint_document_with_context(
+            &cache.document,
+            &cache.extracted,
+            &cache.warnings,
+            true,
+            cache.elapsed_ms,
+            &lint_ctx,
+        );
+        if lint_report.has_errors() {
+            return Err((ExitCode::StrictLintFailure, lint_report.to_compact_json()));
+        }
+
+        let cfg = &cache.extracted.config;
+        let version = match (cfg.version.as_deref(), version_override.as_deref()) {
+            (Some(src_v), Some(arg_v)) if src_v != arg_v => {
+                return Err((
+                    ExitCode::StrictLintFailure,
+                    reproducibility_error_report(
+                        format!(
+                            "Version mismatch: #doc-setup declares `{src_v}`, finalize requested `{arg_v}`."
+                        ),
+                        "Pass matching version or omit override.",
+                    ),
+                ));
+            }
+            (Some(src_v), _) => src_v.to_owned(),
+            (None, Some(arg_v)) if !arg_v.trim().is_empty() => arg_v.trim().to_owned(),
+            (None, _) => {
+                return Err((
+                    ExitCode::StrictLintFailure,
+                    reproducibility_error_report(
+                        String::from(
+                            "Cannot finalize document without an explicit version in #doc-setup.",
+                        ),
+                        "Add `version: \"1.0.0\", status: \"final\", date: \"YYYY-MM-DD\"` to #doc-setup.",
+                    ),
+                ));
+            }
+        };
+
+        if cfg.status != "final" {
+            return Err((
+                ExitCode::StrictLintFailure,
+                reproducibility_error_report(
+                    format!(
+                        "Cannot finalize version `{version}` while #doc-setup status is `{}`.",
+                        cfg.status
+                    ),
+                    "Set `status: \"final\"` and a pinned `date: \"YYYY-MM-DD\"` in #doc-setup before finalizing.",
+                ),
+            ));
+        }
+
+        let final_date = match (cfg.date.as_deref(), date_override.as_deref()) {
+            (Some(src_d), Some(arg_d)) if src_d != arg_d => {
+                return Err((
+                    ExitCode::StrictLintFailure,
+                    reproducibility_error_report(
+                        format!(
+                            "Date mismatch: #doc-setup pins `{src_d}`, finalize requested `{arg_d}`."
+                        ),
+                        "Match the pinned date or omit override.",
+                    ),
+                ));
+            }
+            (Some(src_d), _) => src_d.to_owned(),
+            (None, Some(arg_d)) => arg_d.trim().to_owned(),
+            (None, None) => cache.resolved_date.clone(),
+        };
+
+        if let Err(err) = parse_iso_date(&final_date) {
+            return Err((
+                ExitCode::StrictLintFailure,
+                reproducibility_error_report(
+                    format!("Invalid finalized date `{final_date}`: {err}"),
+                    "Use ISO UTC `YYYY-MM-DD`.",
+                ),
+            ));
+        }
+
+        let source_sha256 = cache.source_sha256.clone();
+        let assets_sha256 = cache.assets_sha256.clone();
+        let entry = VersionLockEntry {
+            date: final_date.clone(),
+            source_sha256: source_sha256.clone(),
+            assets_sha256: assets_sha256.clone(),
+        };
+
+        if let Err(err) = lock_file.record_finalized(&version, entry) {
+            return Err((
+                ExitCode::StrictLintFailure,
+                reproducibility_error_report(
+                    err.to_string(),
+                    "Bump `version` and set `status: \"draft\"` in #doc-setup before editing.",
+                ),
+            ));
+        }
+
+        if let Some(ref path) = disk_lock_path
+            && let Err(err) = lock_file.write_to_path(path)
+        {
+            return Err((
+                ExitCode::CliIoError,
+                json!({
+                    "ok": false,
+                    "tool": TOOL_NAME,
+                    "error": err.to_string(),
+                }),
+            ));
+        }
+
+        self.lock_cache = lock_file;
+        if let Some(ref mut cached) = self.cache {
+            cached.finalized = true;
+            cached.resolved_date = final_date.clone();
+        }
+
+        let mut resp = json!({
+            "ok": true,
+            "tool": TOOL_NAME,
+            "action": "finalize",
+            "version": version,
+            "date": final_date,
+            "source_sha256": source_sha256,
+            "revision": self.tx.revision(),
+        });
+        if let Some(obj) = resp.as_object_mut() {
+            if let Some(ah) = assets_sha256 {
+                obj.insert(String::from("assets_sha256"), Value::String(ah));
+            }
+            if let Some(path) = disk_lock_path {
+                obj.insert(
+                    String::from("lock_path"),
+                    Value::String(path.display().to_string()),
+                );
+            }
+        }
+        Ok(resp)
+    }
+
     /// Queries lazy stdlib reference topics or current document metrics/lints without mutating state.
     pub fn inspect(&mut self, req: InspectRequest) -> Result<Value, String> {
         if let Some(topic) = req.topic.as_deref() {
@@ -311,12 +656,17 @@ impl DocSession {
                 "revision": self.tx.revision(),
                 "pages": 0,
                 "embedded_fonts": embedded_font_count(),
+                "embedded_font_families": embedded_font_families(),
                 "hint": "No active document evaluated yet; call eval(code=...) or inspect(topic=\"primitives\")."
             }));
         }
 
         let revision = self.tx.revision();
-        let cache = self.ensure_compiled()?;
+        let state_snapshot = self.tx.state().clone();
+        let lock_path = Self::effective_lock_path(&state_snapshot);
+        let lock_file = Self::load_lock_file(lock_path.as_deref(), &self.lock_cache)?;
+        let cache = self.ensure_compiled_with_lock(&lock_file)?.clone();
+
         let page_count = cache.document.pages().len();
         let mut page_dims = Vec::with_capacity(page_count);
         let mut page_details = Vec::with_capacity(page_count);
@@ -341,12 +691,18 @@ impl DocSession {
                 .iter()
                 .filter(|c| req.target.as_deref().is_none_or(|t| c.id == t))
                 .map(|c| {
-                    json!({
+                    let mut entry = json!({
                         "id": c.id,
                         "role": c.role,
                         "bbox": [round_1(c.bbox.x0), round_1(c.bbox.y0), round_1(c.bbox.x1), round_1(c.bbox.y1)],
                         "utilization_pct": round_1(c.utilization_pct),
-                    })
+                    });
+                    if let Some(ref ap) = c.asset_path
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        obj.insert(String::from("asset_path"), Value::String(ap.clone()));
+                    }
+                    entry
                 })
                 .collect();
 
@@ -379,16 +735,27 @@ impl DocSession {
                     } else {
                         0.0
                     };
-                    json!({
+                    let sidecar_summary = inspect_asset_sidecar(
+                        state_snapshot.root_dir.as_deref(),
+                        img.asset_path.as_deref(),
+                    );
+                    let mut entry = json!({
                         "id": img.id,
                         "container_id": img.container_id,
+                        "asset_path": img.asset_path,
                         "bbox": [round_1(img.bbox.x0), round_1(img.bbox.y0), round_1(img.bbox.x1), round_1(img.bbox.y1)],
                         "intrinsic_px": [img.intrinsic_w, img.intrinsic_h],
                         "is_raster": img.is_raster,
                         "effective_dpi": eff_dpi,
                         "dpi_floor": dpi_floor,
                         "aspect_distortion_pct": aspect_dist_pct,
-                    })
+                    });
+                    if let Some(sc) = sidecar_summary
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        obj.insert(String::from("sidecar"), sc);
+                    }
+                    entry
                 })
                 .collect();
 
@@ -424,16 +791,44 @@ impl DocSession {
         out.insert(String::from("page_details"), Value::Array(page_details));
         out.insert(String::from("fonts"), Value::Array(used_fonts));
         out.insert(String::from("embedded_fonts"), json!(embedded_font_count()));
+        out.insert(
+            String::from("embedded_font_families"),
+            json!(embedded_font_families()),
+        );
+        if cache.extracted.has_doc_setup || cache.extracted.config.version.is_some() {
+            out.insert(
+                String::from("document_version"),
+                json!({
+                    "version": cache.extracted.config.version.as_deref().unwrap_or("0.0.0-draft"),
+                    "status": cache.extracted.config.status,
+                    "date": cache.resolved_date,
+                    "finalized": cache.finalized,
+                }),
+            );
+        }
+        if !cache.accessed_assets.is_empty() {
+            out.insert(
+                String::from("accessed_assets"),
+                json!(cache.accessed_assets),
+            );
+        }
         if let Some(target) = req.target {
             out.insert(String::from("target"), Value::String(target));
         }
         if req.lint {
-            let report = lint_document(
+            let lint_ctx = LintContext {
+                root_dir: state_snapshot.root_dir.as_deref(),
+                source_sha256: &cache.source_sha256,
+                assets_sha256: cache.assets_sha256.as_deref(),
+                lock_file: Some(&lock_file),
+            };
+            let report = lint_document_with_context(
                 &cache.document,
                 &cache.extracted,
                 &cache.warnings,
                 false,
                 cache.elapsed_ms,
+                &lint_ctx,
             );
             out.insert(String::from("lint"), report.to_compact_json());
         }
@@ -459,16 +854,25 @@ impl DocSession {
             return Err(String::from("at least one export path must be provided"));
         }
 
-        let cache = self.ensure_compiled()?.clone();
+        let state_snapshot = self.tx.state().clone();
+        let lock_path = Self::effective_lock_path(&state_snapshot);
+        let lock_file = Self::load_lock_file(lock_path.as_deref(), &self.lock_cache)?;
+        let cache = self.ensure_compiled_with_lock(&lock_file)?.clone();
+        let prov = ExportProvenance {
+            source_sha256: &cache.source_sha256,
+            resolved_date: &cache.resolved_date,
+            finalized: cache.finalized,
+        };
+
         let mut written_paths = Vec::new();
         let mut inline_pngs = Vec::new();
 
         for path_str in &req.paths {
             let path = PathBuf::from(path_str);
-            let artifact = write_export(
+            let artifact = write_export_with_provenance(
                 &cache.document,
                 Some(&cache.extracted),
-                &cache.source,
+                &prov,
                 &path,
                 req.pages.as_deref(),
                 req.size,
@@ -495,32 +899,86 @@ impl DocSession {
         })
     }
 
-    fn ensure_compiled(&mut self) -> Result<&CompiledCache, String> {
-        let active_source = self.tx.state().source.clone();
-        let active_root = self.tx.state().root_dir.clone();
+    fn ensure_compiled_with_lock(
+        &mut self,
+        lock_file: &VersionLockFile,
+    ) -> Result<&CompiledCache, String> {
+        let state = self.tx.state();
+        let expected_finalized = self
+            .cache
+            .as_ref()
+            .and_then(|c| c.extracted.config.version.as_deref())
+            .is_some_and(|v| lock_file.versions.contains_key(v));
 
         let needs_compile = match &self.cache {
-            Some(c) => c.source != active_source,
+            Some(c) => {
+                c.source != state.source
+                    || c.root_dir != state.root_dir
+                    || c.lock_path != state.lock_path
+                    || c.date_override != state.date_override
+                    || c.finalized != expected_finalized
+            }
             None => true,
         };
 
         if needs_compile {
-            let compiled = compile_source(&active_source, active_root.as_deref())
-                .map_err(|errs| errs.join("; "))?;
-            let extracted = extract_document(&compiled.document, Some(&compiled.main_source));
-            self.cache = Some(CompiledCache {
-                source: active_source,
-                document: compiled.document,
-                extracted,
-                warnings: compiled.warnings,
-                elapsed_ms: compiled.elapsed_ms,
-            });
+            let cache_entry =
+                Self::compile_and_extract(state, lock_file).map_err(|errs| errs.join("; "))?;
+            self.cache = Some(cache_entry);
         }
 
         self.cache
             .as_ref()
             .ok_or_else(|| String::from("compiled document cache unavailable"))
     }
+}
+
+fn inspect_asset_sidecar(root_dir: Option<&Path>, rel_path: Option<&str>) -> Option<Value> {
+    let (root, rel) = (root_dir?, rel_path?);
+    let abs = resolve_contained_path(root, rel).ok()?;
+    let sidecar_path = sidecar_path_for(&abs);
+    if !sidecar_path.exists() {
+        return None;
+    }
+    match ScultaMeta::read_from_path(&sidecar_path) {
+        Ok(meta) => {
+            let anchors: Vec<&str> = meta.semantic_anchors.keys().map(String::as_str).collect();
+            Some(json!({
+                "valid": true,
+                "producer": meta.producer,
+                "bounds": meta.bounds,
+                "anchors": anchors,
+                "palette_tokens": meta.palette_tokens,
+            }))
+        }
+        Err(err) => Some(json!({
+            "valid": false,
+            "error": err.to_string(),
+        })),
+    }
+}
+
+fn reproducibility_error_report(message: String, hint: &str) -> Value {
+    LintReport::from_diagnostics(
+        TOOL_NAME,
+        true,
+        None,
+        vec![Diagnostic {
+            code: DiagnosticCode::Reproducibility,
+            severity: Severity::Error,
+            target: Some(String::from("doc-setup")),
+            location: Some(Location {
+                page: Some(1),
+                line: None,
+                bbox: None,
+            }),
+            message,
+            measured: None,
+            limit: None,
+            hint: Some(String::from(hint)),
+        }],
+    )
+    .to_compact_json()
 }
 
 fn round_1(val: f64) -> f64 {
@@ -533,7 +991,7 @@ fn topic_reference(topic: &str) -> Value {
             "topic": "primitives",
             "import": "#import \"@sculta/doc:0.1.0\": *",
             "primitives": [
-                "doc-setup(format: \"deck-16x9\"|\"deck-4x3\"|\"letter\"|\"a4\"|\"poster-a1\", theme: \"slate-light\"|\"slate-dark\", min_font: 11pt, safe_margin: 36pt)[body] (or #show: doc-setup.with(...))",
+                "doc-setup(format: \"deck-16x9\"|\"deck-4x3\"|\"letter\"|\"a4\"|\"poster-a1\", theme: \"slate-light\"|\"slate-dark\", min_font: 11pt, safe_margin: 36pt, font: auto, version: none, status: \"draft\"|\"final\", date: none)[body]",
                 "slide(title:, kicker:, id:)[body]",
                 "section-page(title:, subtitle:, id:)",
                 "cols(gutter: 18pt, widths: auto)[...]",
@@ -549,6 +1007,11 @@ fn topic_reference(topic: &str) -> Value {
         }),
         "themes" => json!({
             "topic": "themes",
+            "default_fonts": {
+                "sans": "IBM Plex Sans",
+                "serif": "IBM Plex Serif",
+                "mono": "JetBrains Mono"
+            },
             "themes": {
                 "slate-light": { "bg": "#f8fafc", "surface": "#ffffff", "ink": "#0f172a", "accent": "#1d4ed8" },
                 "slate-dark": { "bg": "#0f172a", "surface": "#1e293b", "ink": "#f8fafc", "accent": "#60a5fa" }
@@ -569,21 +1032,30 @@ fn topic_reference(topic: &str) -> Value {
             "checks": {
                 "OVERFLOW": "Error if text/image/shape exceeds page trim, safe margin, or owning container bounds by > 0.5pt.",
                 "COLLISION": "Error if non-nested text-text, text-image, or text-stroke intersections exceed 1.0pt^2.",
-                "CONTRAST": "Error if WCAG 2.1 luminance contrast ratio over z-ordered background falls below 4.5:1 (3.0:1 large/bold).",
+                "CONTRAST": "Error if WCAG 2.1 contrast falls below 4.5:1 (3.0:1 large/bold). Fast vector check on solid fills; lazy background raster 10th-percentile sampling over gradients, images, and partial overlaps.",
                 "TYPOGRAPHY": "Warning below format font floor (11pt deck, 8.5pt letter/a4, 14pt poster-a1), < 18% whitespace, or empty trailing page; error < 6pt.",
                 "ALIGNMENT": "Warning if sibling containers on the same page exhibit 1.0..5.0pt horizontal/vertical edge jitter.",
-                "ASSET_INTEGRITY": "Error if aspect distortion > 2% or effective raster DPI < 48; warning below 96 DPI (deck) or 144 DPI (print)."
+                "ASSET_INTEGRITY": "Error on aspect distortion > 2%, effective DPI < 48, malformed .sculta-meta.json, or root escape; warning on low DPI or theme clash.",
+                "REPRODUCIBILITY": "Error if status=\"final\" lacks version/date or if a finalized version's source/assets mutated without a version bump."
             }
         }),
         "sidecars" => json!({
             "topic": "sidecars",
             "schema_version": sculta_core::meta::SCHEMA_VERSION,
             "suffix": sculta_core::meta::SIDECAR_SUFFIX,
-            "behavior": "Every .pdf/.svg/.png export emits <artifact>.sculta-meta.json with bounds, page & container anchors, theme palette_tokens, and SHA-256 provenance when emit_meta=true."
+            "behavior": "Option A cross-tool handoff: #figure-ref inspects <asset>.sculta-meta.json for bounds, intrinsic_px, and palette_tokens; exports emit <artifact>.sculta-meta.json with document_version provenance."
+        }),
+        "versioning" => json!({
+            "topic": "versioning",
+            "workflow": [
+                "Drafts use status: \"draft\" (mutable version and UTC date / --date override).",
+                "To lock byte-identical PDF/SVG/PNG outputs, set version: \"1.0.0\", status: \"final\", date: \"YYYY-MM-DD\" in #doc-setup and run tx(action=\"finalize\") or `sculta-doc finalize`.",
+                "Rebuilding a locked version enforces locked date, Typst #datetime.today(), PDF /CreationDate, source_sha256, and accessed assets; edits require bumping `version` to a new draft."
+            ]
         }),
         other => json!({
             "ok": false,
-            "error": format!("unknown topic `{other}`; expected primitives, themes, layouts, lints, or sidecars")
+            "error": format!("unknown topic `{other}`; expected primitives, themes, layouts, lints, sidecars, or versioning")
         }),
     }
 }

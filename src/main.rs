@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use sculta_core::mcp::{ExitCode, serve_stdio};
+use sculta_core::meta::lock_path_for;
 use sculta_core::proof::DEFAULT_PROOF_SIZE_PX;
 use sculta_doc::TOOL_NAME;
 use sculta_doc::mcp::ScultaDocMcp;
@@ -34,6 +35,15 @@ enum Commands {
         /// Disable deterministic structural lints
         #[arg(long)]
         no_lint: bool,
+        /// Root directory for resolving relative .typ includes and assets
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Explicit ISO UTC date (YYYY-MM-DD) for draft #datetime.today()
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        date: Option<String>,
+        /// Explicit .sculta-lock.json lockfile path
+        #[arg(long, value_name = "PATH")]
+        lock: Option<PathBuf>,
         /// Export paths (.pdf, .svg, .png); repeatable
         #[arg(long = "out", value_name = "PATH")]
         out: Vec<String>,
@@ -54,13 +64,22 @@ enum Commands {
         /// Include lint diagnostics
         #[arg(long)]
         lint: bool,
+        /// Root directory for resolving relative .typ includes and assets
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Explicit ISO UTC date (YYYY-MM-DD) for draft #datetime.today()
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        date: Option<String>,
+        /// Explicit .sculta-lock.json lockfile path
+        #[arg(long, value_name = "PATH")]
+        lock: Option<PathBuf>,
         /// Filter to 1-based page number
         #[arg(long)]
         page: Option<u32>,
         /// Filter to semantic target identifier
         #[arg(long)]
         target: Option<String>,
-        /// Lazy stdlib reference topic (primitives|themes|layouts|lints|sidecars)
+        /// Lazy stdlib reference topic (primitives|themes|layouts|lints|sidecars|versioning)
         #[arg(long)]
         topic: Option<String>,
         /// Emit JSON output
@@ -74,6 +93,15 @@ enum Commands {
         /// Output paths (.pdf, .svg, .png); repeatable
         #[arg(long = "out", required = true, value_name = "PATH")]
         out: Vec<String>,
+        /// Root directory for resolving relative .typ includes and assets
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Explicit ISO UTC date (YYYY-MM-DD) for draft #datetime.today()
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        date: Option<String>,
+        /// Explicit .sculta-lock.json lockfile path
+        #[arg(long, value_name = "PATH")]
+        lock: Option<PathBuf>,
         /// Optional page selection (e.g. "1,3-4" or "grid")
         #[arg(long)]
         pages: Option<String>,
@@ -84,11 +112,34 @@ enum Commands {
         #[arg(long)]
         no_meta: bool,
     },
+    /// Lock a clean `status: "final"` document version into <file>.sculta-lock.json
+    Finalize {
+        /// Source file path
+        file: String,
+        /// Root directory for resolving relative .typ includes and assets
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Explicit version check/override (if omitted, reads #doc-setup version)
+        #[arg(long)]
+        version: Option<String>,
+        /// Explicit pinned UTC date check/override (YYYY-MM-DD)
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        date: Option<String>,
+        /// Explicit .sculta-lock.json lockfile path
+        #[arg(long, value_name = "PATH")]
+        lock: Option<PathBuf>,
+        /// Emit pretty JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the 4-tool stdio JSON-RPC 2.0 MCP server
     Mcp {
         /// Serve over stdin/stdout (default transport)
         #[arg(long)]
         stdio: bool,
+        /// Workspace root directory for local .typ includes, assets, and lockfile (or SCULTA_DOC_ROOT env)
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
     },
     /// Run Gate 1 benchmark suite (housed in sculta-bench; wired in Week 4)
     Bench {
@@ -100,22 +151,61 @@ enum Commands {
     },
 }
 
-fn read_input(spec: &str) -> Result<(String, Option<PathBuf>), String> {
+struct InputSpec {
+    code: String,
+    root_dir: Option<PathBuf>,
+    lock_path: Option<PathBuf>,
+}
+
+fn validate_root_dir(dir: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    let Some(path) = dir else {
+        return Ok(None);
+    };
+    let canonical = fs::canonicalize(&path)
+        .map_err(|e| format!("invalid root directory `{}`: {e}", path.display()))?;
+    if !canonical.is_dir() {
+        return Err(format!(
+            "root path `{}` is not a directory",
+            canonical.display()
+        ));
+    }
+    Ok(Some(canonical))
+}
+
+fn read_input(
+    spec: &str,
+    explicit_root: Option<PathBuf>,
+    explicit_lock: Option<PathBuf>,
+) -> Result<InputSpec, String> {
+    let validated_root = validate_root_dir(explicit_root)?;
     if spec == "-" {
         let mut buf = String::new();
         io::stdin()
             .read_to_string(&mut buf)
             .map_err(|e| format!("failed to read stdin: {e}"))?;
-        Ok((buf, None))
+        Ok(InputSpec {
+            code: buf,
+            root_dir: validated_root,
+            lock_path: explicit_lock,
+        })
     } else {
         let path = Path::new(spec);
         let text = fs::read_to_string(path)
             .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-        let root_dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf);
-        Ok((text, root_dir))
+        let inferred_root = path.parent().map(|p| {
+            if p.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                p.to_path_buf()
+            }
+        });
+        let root_dir = validated_root.or(inferred_root);
+        let lock_path = explicit_lock.or_else(|| Some(lock_path_for(path)));
+        Ok(InputSpec {
+            code: text,
+            root_dir,
+            lock_path,
+        })
     }
 }
 
@@ -139,12 +229,15 @@ fn run() -> ExitCode {
             file,
             no_strict,
             no_lint,
+            root,
+            date,
+            lock,
             out,
             pages,
             size,
             json,
         } => {
-            let (code, root_dir) = match read_input(&file) {
+            let input = match read_input(&file, root, lock) {
                 Ok(v) => v,
                 Err(err) => {
                     eprintln!("{TOOL_NAME}: {err}");
@@ -153,8 +246,10 @@ fn run() -> ExitCode {
             };
             let mut session = DocSession::new();
             let outcome = session.eval(EvalRequest {
-                code,
-                root_dir,
+                code: input.code,
+                root_dir: input.root_dir,
+                date,
+                lock_path: input.lock_path,
                 strict: !no_strict,
                 lint: !no_lint,
                 out,
@@ -179,6 +274,9 @@ fn run() -> ExitCode {
         Commands::Inspect {
             file,
             lint,
+            root,
+            date,
+            lock,
             page,
             target,
             topic,
@@ -186,7 +284,7 @@ fn run() -> ExitCode {
         } => {
             let mut session = DocSession::new();
             if let Some(spec) = file {
-                let (code, root_dir) = match read_input(&spec) {
+                let input = match read_input(&spec, root, lock) {
                     Ok(v) => v,
                     Err(err) => {
                         eprintln!("{TOOL_NAME}: {err}");
@@ -194,8 +292,10 @@ fn run() -> ExitCode {
                     }
                 };
                 let outcome = session.eval(EvalRequest {
-                    code,
-                    root_dir,
+                    code: input.code,
+                    root_dir: input.root_dir,
+                    date,
+                    lock_path: input.lock_path,
                     strict: false,
                     lint: true,
                     ..EvalRequest::default()
@@ -232,11 +332,14 @@ fn run() -> ExitCode {
         Commands::Export {
             file,
             out,
+            root,
+            date,
+            lock,
             pages,
             size,
             no_meta,
         } => {
-            let (code, root_dir) = match read_input(&file) {
+            let input = match read_input(&file, root, lock) {
                 Ok(v) => v,
                 Err(err) => {
                     eprintln!("{TOOL_NAME}: {err}");
@@ -245,8 +348,10 @@ fn run() -> ExitCode {
             };
             let mut session = DocSession::new();
             let eval_out = session.eval(EvalRequest {
-                code,
-                root_dir,
+                code: input.code,
+                root_dir: input.root_dir,
+                date,
+                lock_path: input.lock_path,
                 strict: true,
                 lint: true,
                 ..EvalRequest::default()
@@ -277,8 +382,71 @@ fn run() -> ExitCode {
                 }
             }
         }
-        Commands::Mcp { stdio: _ } => {
-            let mut server = ScultaDocMcp::new();
+        Commands::Finalize {
+            file,
+            root,
+            version,
+            date,
+            lock,
+            json,
+        } => {
+            if file == "-" && lock.is_none() {
+                eprintln!("{TOOL_NAME}: `finalize` from stdin requires explicit `--lock <PATH>`");
+                return ExitCode::CliIoError;
+            }
+            let input = match read_input(&file, root, lock) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("{TOOL_NAME}: {err}");
+                    return ExitCode::CliIoError;
+                }
+            };
+            let mut session = DocSession::new();
+            let eval_out = session.eval(EvalRequest {
+                code: input.code,
+                root_dir: input.root_dir,
+                date: date.clone(),
+                lock_path: input.lock_path.clone(),
+                strict: true,
+                lint: true,
+                ..EvalRequest::default()
+            });
+            if eval_out.exit_code != ExitCode::Success {
+                eprintln!(
+                    "{}",
+                    serde_json::to_string_pretty(&eval_out.json).unwrap_or_default()
+                );
+                return eval_out.exit_code;
+            }
+            match session.finalize(version, date, input.lock_path) {
+                Ok(val) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                    } else {
+                        println!("{}", serde_json::to_string(&val).unwrap_or_default());
+                    }
+                    ExitCode::Success
+                }
+                Err((code, val)) => {
+                    eprintln!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                    code
+                }
+            }
+        }
+        Commands::Mcp { stdio: _, root } => {
+            let effective_root = root.or_else(|| {
+                std::env::var_os("SCULTA_DOC_ROOT")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            });
+            let validated = match validate_root_dir(effective_root) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("{TOOL_NAME}: {err}");
+                    return ExitCode::CliIoError;
+                }
+            };
+            let mut server = ScultaDocMcp::with_root(validated);
             if let Err(err) = serve_stdio(&mut server) {
                 eprintln!("{TOOL_NAME} mcp I/O error: {err}");
                 return ExitCode::CliIoError;

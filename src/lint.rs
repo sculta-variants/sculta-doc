@@ -1,21 +1,27 @@
-//! Zero-ML deterministic structural linter implementing the 6 `Sculta-Doc` checks:
-//! `OVERFLOW`, `COLLISION`, `CONTRAST`, `TYPOGRAPHY`, `ALIGNMENT`, and `ASSET_INTEGRITY`.
+//! Zero-ML deterministic structural linter implementing the `Sculta-Doc` checks:
+//! `OVERFLOW`, `COLLISION`, `CONTRAST`, `TYPOGRAPHY`, `ALIGNMENT`, `ASSET_INTEGRITY`,
+//! and `REPRODUCIBILITY`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use sculta_core::lint::{
     Diagnostic, DiagnosticCode, LintReport, Location, Rect2D, Severity, SpatialItem, WCAG_AA_LARGE,
-    WCAG_AA_NORMAL, contrast_ratio, find_overlaps,
+    WCAG_AA_NORMAL, contrast_ratio, find_overlaps, relative_luminance,
 };
-use sculta_core::proof::{RgbaImage, decode_png};
+use sculta_core::meta::{ScultaMeta, VersionLockFile, sidecar_path_for};
+use sculta_core::proof::RgbaImage;
 use serde_json::{Value, json};
+use typst::layout::{Frame, FrameItem};
+use typst::utils::Scalar;
 use typst_layout::PagedDocument;
+use typst_render::RenderOptions;
 
 use crate::TOOL_NAME;
 use crate::frame::{
-    ContainerRecord, ExtractedDocument, ExtractedPage, ImageLeaf, TextLeaf,
-    composite_rgba_over_opaque,
+    ContainerRecord, ExtractedDocument, ExtractedPage, TextLeaf, composite_rgba_over_opaque,
 };
+use crate::world::{parse_iso_date, resolve_contained_path};
 
 const OVERFLOW_TOLERANCE_PT: f64 = 0.5;
 const COLLISION_MIN_AREA_PT2: f64 = 1.0;
@@ -23,7 +29,20 @@ const MIN_WHITESPACE_RATIO: f64 = 0.18;
 const ASPECT_DISTORTION_LIMIT: f64 = 0.02;
 const HARD_MIN_FONT_PT: f64 = 6.0;
 
-/// Runs all 6 deterministic Frame-tree checks and returns a standardized [`LintReport`].
+/// External context supplied to [`lint_document_with_context`] for sidecar and lockfile checks.
+#[derive(Debug, Clone, Default)]
+pub struct LintContext<'a> {
+    /// Optional project root directory containing referenced local assets and sidecars.
+    pub root_dir: Option<&'a Path>,
+    /// Hex SHA-256 of the primary Typst source under evaluation.
+    pub source_sha256: &'a str,
+    /// Optional hex SHA-256 of sorted accessed project includes and image assets.
+    pub assets_sha256: Option<&'a str>,
+    /// Optional version lockfile enforcing immutability of finalized versions.
+    pub lock_file: Option<&'a VersionLockFile>,
+}
+
+/// Runs all deterministic Frame-tree checks with default context and returns a [`LintReport`].
 #[must_use]
 pub fn lint_document(
     doc: &PagedDocument,
@@ -32,8 +51,27 @@ pub fn lint_document(
     strict: bool,
     elapsed_ms: u64,
 ) -> LintReport {
+    lint_document_with_context(
+        doc,
+        extracted,
+        compiler_warnings,
+        strict,
+        elapsed_ms,
+        &LintContext::default(),
+    )
+}
+
+/// Runs all deterministic Frame-tree, sidecar, and version-lock checks and returns a [`LintReport`].
+#[must_use]
+pub fn lint_document_with_context(
+    doc: &PagedDocument,
+    extracted: &ExtractedDocument,
+    compiler_warnings: &[String],
+    strict: bool,
+    elapsed_ms: u64,
+    ctx: &LintContext<'_>,
+) -> LintReport {
     let mut diagnostics = Vec::new();
-    let mut decoded_pngs: HashMap<(u32, usize), RgbaImage> = HashMap::new();
 
     if doc.pages().is_empty() {
         diagnostics.push(Diagnostic {
@@ -50,7 +88,9 @@ pub fn lint_document(
         });
     }
 
-    for page in &extracted.pages {
+    check_reproducibility(extracted, ctx, &mut diagnostics);
+
+    for (page_idx, page) in extracted.pages.iter().enumerate() {
         if page.width_pt < 16.0 || page.height_pt < 16.0 {
             diagnostics.push(Diagnostic {
                 code: DiagnosticCode::Clipping,
@@ -76,7 +116,7 @@ pub fn lint_document(
 
         check_overflow(page, extracted.config.safe_margin_pt, &mut diagnostics);
         check_collisions(page, &mut diagnostics);
-        check_contrast(page, &mut decoded_pngs, &mut diagnostics);
+        check_contrast(doc, page_idx, page, &mut diagnostics);
         check_typography_page(
             page,
             &extracted.config.format,
@@ -84,7 +124,7 @@ pub fn lint_document(
             &mut diagnostics,
         );
         check_alignment(page, &mut diagnostics);
-        check_assets(page, &extracted.config.format, &mut diagnostics);
+        check_assets(page, extracted, ctx, &mut diagnostics);
     }
 
     check_orphan_trailing_page(extracted, &mut diagnostics);
@@ -123,7 +163,7 @@ fn check_overflow(page: &ExtractedPage, safe_margin_pt: f64, diagnostics: &mut V
         None
     };
 
-    let container_map: HashMap<&str, &ContainerRecord> =
+    let container_map: std::collections::HashMap<&str, &ContainerRecord> =
         page.containers.iter().map(|c| (c.id.as_str(), c)).collect();
 
     // Track worst overflow per (scope_key, target_id) to keep diagnostics concise and precise.
@@ -467,24 +507,146 @@ fn check_collisions(page: &ExtractedPage, diagnostics: &mut Vec<Diagnostic>) {
     }
 }
 
+fn check_reproducibility(
+    extracted: &ExtractedDocument,
+    ctx: &LintContext<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if !extracted.has_doc_setup {
+        return;
+    }
+
+    let cfg = &extracted.config;
+    if cfg.status != "draft" && cfg.status != "final" {
+        diagnostics.push(Diagnostic {
+            code: DiagnosticCode::Reproducibility,
+            severity: Severity::Error,
+            target: Some(String::from("doc-setup")),
+            location: Some(Location {
+                page: Some(1),
+                line: None,
+                bbox: None,
+            }),
+            message: format!(
+                "Invalid #doc-setup status `{}` (expected \"draft\" or \"final\").",
+                cfg.status
+            ),
+            measured: None,
+            limit: None,
+            hint: Some(String::from("Set status: \"draft\" or status: \"final\".")),
+        });
+        return;
+    }
+
+    if let Some(date_str) = cfg.date.as_deref()
+        && let Err(err) = parse_iso_date(date_str)
+    {
+        diagnostics.push(Diagnostic {
+            code: DiagnosticCode::Reproducibility,
+            severity: Severity::Error,
+            target: Some(String::from("doc-setup")),
+            location: Some(Location {
+                page: Some(1),
+                line: None,
+                bbox: None,
+            }),
+            message: format!("Invalid #doc-setup date `{date_str}`: {err}."),
+            measured: None,
+            limit: None,
+            hint: Some(String::from("Use ISO UTC date format `YYYY-MM-DD`.")),
+        });
+    }
+
+    let locked_entry = cfg
+        .version
+        .as_deref()
+        .and_then(|v| ctx.lock_file.and_then(|lf| lf.versions.get(v)));
+
+    if cfg.status == "final" {
+        if cfg.version.is_none() {
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::Reproducibility,
+                severity: Severity::Error,
+                target: Some(String::from("doc-setup")),
+                location: Some(Location {
+                    page: Some(1),
+                    line: None,
+                    bbox: None,
+                }),
+                message: String::from(
+                    "Finalized document (`status: \"final\"`) requires an explicit `version` in #doc-setup.",
+                ),
+                measured: None,
+                limit: None,
+                hint: Some(String::from(
+                    "Add `version: \"1.0.0\", date: \"YYYY-MM-DD\"` to #doc-setup.",
+                )),
+            });
+        } else if cfg.date.is_none() && locked_entry.is_none() {
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::Reproducibility,
+                severity: Severity::Error,
+                target: Some(String::from("doc-setup")),
+                location: Some(Location {
+                    page: Some(1),
+                    line: None,
+                    bbox: None,
+                }),
+                message: format!(
+                    "Finalized version `{}` requires a pinned `date: \"YYYY-MM-DD\"` in #doc-setup (or existing lockfile entry).",
+                    cfg.version.as_deref().unwrap_or("")
+                ),
+                measured: None,
+                limit: None,
+                hint: Some(String::from(
+                    "Pin `date: \"YYYY-MM-DD\"` in #doc-setup so rebuilds are byte-identical.",
+                )),
+            });
+        }
+    }
+
+    if let Some(ver) = cfg.version.as_deref()
+        && let Some(lock) = ctx.lock_file
+        && let Err(msg) = lock.verify_against(
+            ver,
+            &cfg.status,
+            cfg.date.as_deref(),
+            ctx.source_sha256,
+            ctx.assets_sha256,
+        )
+    {
+        diagnostics.push(Diagnostic {
+            code: DiagnosticCode::Reproducibility,
+            severity: Severity::Error,
+            target: Some(String::from("doc-setup")),
+            location: Some(Location {
+                page: Some(1),
+                line: None,
+                bbox: None,
+            }),
+            message: msg,
+            measured: None,
+            limit: None,
+            hint: Some(String::from(
+                "Bump `version` and set `status: \"draft\"` in #doc-setup before editing a finalized document.",
+            )),
+        });
+    }
+}
+
 fn check_contrast(
+    doc: &PagedDocument,
+    page_idx: usize,
     page: &ExtractedPage,
-    decoded_pngs: &mut HashMap<(u32, usize), RgbaImage>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let mut emitted_targets: BTreeSet<(Option<String>, Option<u32>)> = BTreeSet::new();
+    let mut bg_raster_cache: Option<Result<(RgbaImage, f64), String>> = None;
 
     for text in &page.texts {
         let Some(fg_raw) = text.fill_rgba else {
             continue;
         };
-
-        let bg_rgba = resolve_background_behind_text(page, text, decoded_pngs);
-        let fg_comp = composite_rgba_over_opaque(fg_raw, bg_rgba);
-
-        let fg_rgb = [fg_comp[0], fg_comp[1], fg_comp[2]];
-        let bg_rgb = [bg_rgba[0], bg_rgba[1], bg_rgba[2]];
-        let ratio = contrast_ratio(fg_rgb, bg_rgb);
 
         let is_large =
             text.font_size_pt >= 18.0 || (text.font_size_pt >= 14.0 && text.font_weight >= 700);
@@ -494,7 +656,33 @@ fn check_contrast(
             WCAG_AA_NORMAL
         };
 
-        if ratio + 1e-6 < limit {
+        let measured_ratio = if text_needs_pixel_sampling(page, text) {
+            let raster_res = bg_raster_cache.get_or_insert_with(|| {
+                render_page_background_rgba(doc, page_idx, page.width_pt, page.height_pt)
+            });
+            match raster_res {
+                Ok((bg_img, scale)) => {
+                    sample_background_contrast_p10(fg_raw, text.bbox, bg_img, *scale)
+                }
+                Err(_) => {
+                    let bg_rgba = resolve_solid_background_behind_text(page, text);
+                    let fg_comp = composite_rgba_over_opaque(fg_raw, bg_rgba);
+                    contrast_ratio(
+                        [fg_comp[0], fg_comp[1], fg_comp[2]],
+                        [bg_rgba[0], bg_rgba[1], bg_rgba[2]],
+                    )
+                }
+            }
+        } else {
+            let bg_rgba = resolve_solid_background_behind_text(page, text);
+            let fg_comp = composite_rgba_over_opaque(fg_raw, bg_rgba);
+            contrast_ratio(
+                [fg_comp[0], fg_comp[1], fg_comp[2]],
+                [bg_rgba[0], bg_rgba[1], bg_rgba[2]],
+            )
+        };
+
+        if measured_ratio + 1e-6 < limit {
             let dedup_key = (text.container_id.clone(), text.line);
             if !emitted_targets.insert(dedup_key) {
                 continue;
@@ -513,10 +701,10 @@ fn check_contrast(
                     bbox: Some([text.bbox.x0, text.bbox.y0, text.bbox.x1, text.bbox.y1]),
                 }),
                 message: format!(
-                    "WCAG contrast ratio {ratio:.2}:1 for `{}` is below AA floor {limit:.1}:1.",
+                    "WCAG contrast ratio {measured_ratio:.2}:1 for `{}` is below AA floor {limit:.1}:1.",
                     snippet(&text.text)
                 ),
-                measured: Some((ratio * 100.0).round() / 100.0),
+                measured: Some((measured_ratio * 100.0).round() / 100.0),
                 limit: Some(limit),
                 hint: Some(String::from(
                     "Use theme ink tokens or increase text contrast against background fill.",
@@ -526,139 +714,136 @@ fn check_contrast(
     }
 }
 
-fn resolve_background_behind_text(
-    page: &ExtractedPage,
-    text: &TextLeaf,
-    decoded_pngs: &mut HashMap<(u32, usize), RgbaImage>,
-) -> [u8; 4] {
+fn text_needs_pixel_sampling(page: &ExtractedPage, text: &TextLeaf) -> bool {
+    if page.page_bg_complex {
+        return true;
+    }
+    let text_area = text.bbox.area().max(1e-6);
+
+    for img in &page.images {
+        if img.z_index < text.z_index && text.bbox.intersection_area(&img.bbox) > 0.5 {
+            return true;
+        }
+    }
+
+    for shape in &page.shapes {
+        if shape.z_index >= text.z_index {
+            continue;
+        }
+        let overlap = text.bbox.intersection_area(&shape.bbox);
+        if overlap > 0.5
+            && (shape.has_complex_fill || (shape.fill_rgba.is_some() && overlap < 0.98 * text_area))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn resolve_solid_background_behind_text(page: &ExtractedPage, text: &TextLeaf) -> [u8; 4] {
     let mut bg = page.page_bg_rgba;
     let text_area = text.bbox.area().max(1e-6);
 
-    // Interleave shapes and images below `text.z_index` in ascending paint order.
-    let mut shape_idx = 0;
-    let mut img_idx = 0;
-
-    while shape_idx < page.shapes.len() || img_idx < page.images.len() {
-        let next_shape_z = page
-            .shapes
-            .get(shape_idx)
-            .filter(|s| s.z_index < text.z_index)
-            .map(|s| s.z_index);
-        let next_img_z = page
-            .images
-            .get(img_idx)
-            .filter(|i| i.z_index < text.z_index)
-            .map(|i| i.z_index);
-
-        match (next_shape_z, next_img_z) {
-            (Some(sz), Some(iz)) if sz <= iz => {
-                let shape = &page.shapes[shape_idx];
-                shape_idx += 1;
-                if let Some(fill) = shape.fill_rgba
-                    && text.bbox.intersection_area(&shape.bbox) >= 0.5 * text_area
-                {
-                    bg = composite_rgba_over_opaque(fill, bg);
-                }
-            }
-            (Some(_), Some(_)) | (None, Some(_)) => {
-                let img = &page.images[img_idx];
-                img_idx += 1;
-                if text.bbox.intersection_area(&img.bbox) >= 0.5 * text_area
-                    && let Some(sampled) =
-                        sample_image_region(page.page, img, text.bbox, decoded_pngs)
-                {
-                    bg = composite_rgba_over_opaque(sampled, bg);
-                }
-            }
-            (Some(_), None) => {
-                let shape = &page.shapes[shape_idx];
-                shape_idx += 1;
-                if let Some(fill) = shape.fill_rgba
-                    && text.bbox.intersection_area(&shape.bbox) >= 0.5 * text_area
-                {
-                    bg = composite_rgba_over_opaque(fill, bg);
-                }
-            }
-            (None, None) => break,
+    for shape in &page.shapes {
+        if shape.z_index >= text.z_index {
+            break;
+        }
+        if let Some(fill) = shape.fill_rgba
+            && text.bbox.intersection_area(&shape.bbox) >= 0.5 * text_area
+        {
+            bg = composite_rgba_over_opaque(fill, bg);
         }
     }
 
     bg
 }
 
-fn sample_image_region(
-    page_num: u32,
-    img: &ImageLeaf,
-    text_bbox: Rect2D,
-    decoded_pngs: &mut HashMap<(u32, usize), RgbaImage>,
-) -> Option<[u8; 4]> {
-    let key = (page_num, img.id);
-    let decoded = match decoded_pngs.entry(key) {
-        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::hash_map::Entry::Vacant(entry) => {
-            let bytes = img.raster_png_bytes.as_ref()?;
-            let parsed = decode_png(bytes).ok()?;
-            entry.insert(parsed)
+fn strip_text_from_frame(frame: &mut Frame) {
+    frame.retain(|item| match item {
+        FrameItem::Text(_) => false,
+        FrameItem::Group(group) => {
+            strip_text_from_frame(&mut group.frame);
+            true
         }
-    };
-    let iw = img.bbox.width();
-    let ih = img.bbox.height();
-    if iw <= 0.0 || ih <= 0.0 || decoded.width == 0 || decoded.height == 0 {
-        return None;
-    }
+        _ => true,
+    });
+}
 
-    let inter = intersect_rect(text_bbox, img.bbox);
-    if inter.area() <= 0.0 {
-        return None;
-    }
+fn render_page_background_rgba(
+    doc: &PagedDocument,
+    page_idx: usize,
+    width_pt: f64,
+    height_pt: f64,
+) -> Result<(RgbaImage, f64), String> {
+    let mut bg_page = doc
+        .pages()
+        .get(page_idx)
+        .ok_or_else(|| format!("page index {page_idx} out of bounds"))?
+        .clone();
+    strip_text_from_frame(&mut bg_page.frame);
 
-    let px_w = f64::from(decoded.width);
-    let px_h = f64::from(decoded.height);
-    let x0 = (((inter.x0 - img.bbox.x0) / iw) * px_w)
-        .floor()
-        .clamp(0.0, px_w - 1.0) as u32;
-    let y0 = (((inter.y0 - img.bbox.y0) / ih) * px_h)
-        .floor()
-        .clamp(0.0, px_h - 1.0) as u32;
-    let x1 = (((inter.x1 - img.bbox.x0) / iw) * px_w)
-        .ceil()
-        .clamp(1.0, px_w) as u32;
-    let y1 = (((inter.y1 - img.bbox.y0) / ih) * px_h)
-        .ceil()
-        .clamp(1.0, px_h) as u32;
+    let max_dim = width_pt.max(height_pt).max(1.0);
+    let scale = (1440.0 / max_dim).clamp(1.0, 2.0);
+    let pixmap = typst_render::render(
+        &bg_page,
+        &RenderOptions {
+            pixel_per_pt: Scalar::new(scale),
+            render_bleed: false,
+        },
+    );
+    let img = RgbaImage::from_premultiplied_rgba(pixmap.width(), pixmap.height(), pixmap.data())
+        .map_err(|e| e.to_string())?;
+    Ok((img, scale))
+}
 
-    let mut sum_r: u64 = 0;
-    let mut sum_g: u64 = 0;
-    let mut sum_b: u64 = 0;
-    let mut sum_a: u64 = 0;
-    let mut count: u64 = 0;
+fn sample_background_contrast_p10(
+    fg_raw: [u8; 4],
+    bbox: Rect2D,
+    bg_img: &RgbaImage,
+    scale: f64,
+) -> f64 {
+    let max_w = f64::from(bg_img.width.max(1));
+    let max_h = f64::from(bg_img.height.max(1));
+
+    let x0 = (bbox.x0 * scale).floor().clamp(0.0, max_w - 1.0) as u32;
+    let y0 = (bbox.y0 * scale).floor().clamp(0.0, max_h - 1.0) as u32;
+    let x1 = ((bbox.x1 * scale).ceil() as u32)
+        .max(x0 + 1)
+        .min(bg_img.width.max(1));
+    let y1 = ((bbox.y1 * scale).ceil() as u32)
+        .max(y0 + 1)
+        .min(bg_img.height.max(1));
 
     let step_x = ((x1 - x0) / 16).max(1);
     let step_y = ((y1 - y0) / 16).max(1);
+
+    let mut ratios = Vec::new();
     let mut y = y0;
     while y < y1 {
         let mut x = x0;
         while x < x1 {
-            let off = ((y as usize) * (decoded.width as usize) + (x as usize)) * 4;
-            sum_r += u64::from(decoded.pixels[off]);
-            sum_g += u64::from(decoded.pixels[off + 1]);
-            sum_b += u64::from(decoded.pixels[off + 2]);
-            sum_a += u64::from(decoded.pixels[off + 3]);
-            count += 1;
+            let off = ((y as usize) * (bg_img.width as usize) + (x as usize)) * 4;
+            if let Some(px) = bg_img.pixels.get(off..off + 4) {
+                let raw_bg = [px[0], px[1], px[2], px[3]];
+                let bg_opaque = composite_rgba_over_opaque(raw_bg, [255, 255, 255, 255]);
+                let fg_comp = composite_rgba_over_opaque(fg_raw, bg_opaque);
+                ratios.push(contrast_ratio(
+                    [fg_comp[0], fg_comp[1], fg_comp[2]],
+                    [bg_opaque[0], bg_opaque[1], bg_opaque[2]],
+                ));
+            }
             x += step_x;
         }
         y += step_y;
     }
 
-    if count == 0 {
-        return None;
+    if ratios.is_empty() {
+        return 21.0;
     }
-    Some([
-        u8::try_from(sum_r / count).unwrap_or(255),
-        u8::try_from(sum_g / count).unwrap_or(255),
-        u8::try_from(sum_b / count).unwrap_or(255),
-        u8::try_from(sum_a / count).unwrap_or(255),
-    ])
+    ratios.sort_by(f64::total_cmp);
+    let p10_idx = (ratios.len() / 10).min(ratios.len() - 1);
+    ratios[p10_idx]
 }
 
 fn check_typography_page(
@@ -833,7 +1018,13 @@ fn check_alignment(page: &ExtractedPage, diagnostics: &mut Vec<Diagnostic>) {
     }
 }
 
-fn check_assets(page: &ExtractedPage, format: &str, diagnostics: &mut Vec<Diagnostic>) {
+fn check_assets(
+    page: &ExtractedPage,
+    extracted: &ExtractedDocument,
+    ctx: &LintContext<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let format = extracted.config.format.as_str();
     let dpi_floor = match format {
         "letter" | "a4" | "poster-a1" => 144.0,
         _ => 96.0,
@@ -858,8 +1049,10 @@ fn check_assets(page: &ExtractedPage, format: &str, diagnostics: &mut Vec<Diagno
         let intrinsic_ar = img.intrinsic_w / img.intrinsic_h;
         let rendered_ar = rendered_w / rendered_h;
         let distortion = (intrinsic_ar - rendered_ar).abs() / intrinsic_ar;
+        let mut aspect_reported = false;
         if distortion > ASPECT_DISTORTION_LIMIT {
             let pct = distortion * 100.0;
+            aspect_reported = true;
             diagnostics.push(Diagnostic {
                 code: DiagnosticCode::AssetIntegrity,
                 severity: Severity::Error,
@@ -881,11 +1074,13 @@ fn check_assets(page: &ExtractedPage, format: &str, diagnostics: &mut Vec<Diagno
             });
         }
 
+        let mut dpi_reported = false;
         if img.is_raster {
             let dpi_x = img.intrinsic_w / (rendered_w / 72.0);
             let dpi_y = img.intrinsic_h / (rendered_h / 72.0);
             let eff_dpi = dpi_x.min(dpi_y);
             if eff_dpi < dpi_floor {
+                dpi_reported = true;
                 let severity = if eff_dpi < 48.0 {
                     Severity::Error
                 } else {
@@ -894,7 +1089,7 @@ fn check_assets(page: &ExtractedPage, format: &str, diagnostics: &mut Vec<Diagno
                 diagnostics.push(Diagnostic {
                     code: DiagnosticCode::AssetIntegrity,
                     severity,
-                    target: Some(target),
+                    target: Some(target.clone()),
                     location: Some(Location {
                         page: Some(page.page),
                         line: img.line,
@@ -912,6 +1107,263 @@ fn check_assets(page: &ExtractedPage, format: &str, diagnostics: &mut Vec<Diagno
                 });
             }
         }
+
+        if let Some(root) = ctx.root_dir
+            && let Some(rel) = img.asset_path.as_deref()
+        {
+            match resolve_contained_path(root, rel) {
+                Err(err) => {
+                    diagnostics.push(Diagnostic {
+                        code: DiagnosticCode::AssetIntegrity,
+                        severity: Severity::Error,
+                        target: Some(target),
+                        location: Some(Location {
+                            page: Some(page.page),
+                            line: img.line,
+                            bbox: Some([img.bbox.x0, img.bbox.y0, img.bbox.x1, img.bbox.y1]),
+                        }),
+                        message: format!("Asset `{rel}` failed containment resolution: {err}."),
+                        measured: None,
+                        limit: None,
+                        hint: Some(String::from(
+                            "Keep referenced assets inside the configured root directory.",
+                        )),
+                    });
+                }
+                Ok(asset_abs) => {
+                    let sidecar_path = sidecar_path_for(&asset_abs);
+                    if sidecar_path.exists() {
+                        match ScultaMeta::read_from_path(&sidecar_path) {
+                            Err(err) => {
+                                diagnostics.push(Diagnostic {
+                                    code: DiagnosticCode::AssetIntegrity,
+                                    severity: Severity::Error,
+                                    target: Some(target),
+                                    location: Some(Location {
+                                        page: Some(page.page),
+                                        line: img.line,
+                                        bbox: Some([
+                                            img.bbox.x0,
+                                            img.bbox.y0,
+                                            img.bbox.x1,
+                                            img.bbox.y1,
+                                        ]),
+                                    }),
+                                    message: format!(
+                                        "Malformed .sculta-meta.json sidecar for `{rel}`: {err}."
+                                    ),
+                                    measured: None,
+                                    limit: None,
+                                    hint: Some(String::from(
+                                        "Re-export the source asset cleanly from its upstream Sculta tool.",
+                                    )),
+                                });
+                            }
+                            Ok(meta) => {
+                                check_asset_sidecar(
+                                    &SidecarCheckInput {
+                                        page_num: page.page,
+                                        img_id: img.id,
+                                        img_line: img.line,
+                                        img_bbox: img.bbox,
+                                        rel,
+                                        target: &target,
+                                        meta: &meta,
+                                        extracted,
+                                        dpi_floor,
+                                        aspect_reported,
+                                        dpi_reported,
+                                    },
+                                    diagnostics,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct SidecarCheckInput<'a> {
+    page_num: u32,
+    img_id: usize,
+    img_line: Option<u32>,
+    img_bbox: Rect2D,
+    rel: &'a str,
+    target: &'a str,
+    meta: &'a ScultaMeta,
+    extracted: &'a ExtractedDocument,
+    dpi_floor: f64,
+    aspect_reported: bool,
+    dpi_reported: bool,
+}
+
+fn check_asset_sidecar(input: &SidecarCheckInput<'_>, diagnostics: &mut Vec<Diagnostic>) {
+    let page_num = input.page_num;
+    let img_id = input.img_id;
+    let img_line = input.img_line;
+    let img_bbox = input.img_bbox;
+    let rel = input.rel;
+    let target = input.target;
+    let meta = input.meta;
+    let extracted = input.extracted;
+    let dpi_floor = input.dpi_floor;
+    let aspect_reported = input.aspect_reported;
+    let dpi_reported = input.dpi_reported;
+    let rendered_w = img_bbox.width();
+    let rendered_h = img_bbox.height();
+
+    if let Some(bounds) = &meta.bounds
+        && bounds.width > 0.0
+        && bounds.height > 0.0
+    {
+        if !aspect_reported {
+            let meta_ar = bounds.width / bounds.height;
+            let rendered_ar = rendered_w / rendered_h;
+            let distortion = (meta_ar - rendered_ar).abs() / meta_ar;
+            if distortion > ASPECT_DISTORTION_LIMIT {
+                let pct = distortion * 100.0;
+                diagnostics.push(Diagnostic {
+                    code: DiagnosticCode::AssetIntegrity,
+                    severity: Severity::Error,
+                    target: Some(target.to_owned()),
+                    location: Some(Location {
+                        page: Some(page_num),
+                        line: img_line,
+                        bbox: Some([img_bbox.x0, img_bbox.y0, img_bbox.x1, img_bbox.y1]),
+                    }),
+                    message: format!(
+                        "Placed `{rel}` aspect ratio diverges {pct:.1}% from sidecar bounds ({:.1}x{:.1}{}).",
+                        bounds.width, bounds.height, meta.units
+                    ),
+                    measured: Some(round_1(pct)),
+                    limit: Some(ASPECT_DISTORTION_LIMIT * 100.0),
+                    hint: Some(String::from(
+                        "Preserve upstream sidecar aspect ratio with fit: \"contain\".",
+                    )),
+                });
+            }
+        }
+
+        if !dpi_reported
+            && let Some([pw, ph]) = bounds.intrinsic_px
+            && pw > 0
+            && ph > 0
+        {
+            let dpi_x = f64::from(pw) / (rendered_w / 72.0);
+            let dpi_y = f64::from(ph) / (rendered_h / 72.0);
+            let eff_dpi = dpi_x.min(dpi_y);
+            if eff_dpi < dpi_floor {
+                let severity = if eff_dpi < 48.0 {
+                    Severity::Error
+                } else {
+                    Severity::Warning
+                };
+                diagnostics.push(Diagnostic {
+                    code: DiagnosticCode::AssetIntegrity,
+                    severity,
+                    target: Some(target.to_owned()),
+                    location: Some(Location {
+                        page: Some(page_num),
+                        line: img_line,
+                        bbox: Some([img_bbox.x0, img_bbox.y0, img_bbox.x1, img_bbox.y1]),
+                    }),
+                    message: format!(
+                        "Sidecar intrinsic_px for `{rel}` (#{img_id}) yields {eff_dpi:.1} effective DPI (< {dpi_floor:.0} DPI floor)."
+                    ),
+                    measured: Some(round_1(eff_dpi)),
+                    limit: Some(dpi_floor),
+                    hint: Some(String::from(
+                        "Re-export at higher pixel resolution or reduce placed dimensions.",
+                    )),
+                });
+            }
+        }
+    }
+
+    if let Some(asset_bg) = meta
+        .palette_tokens
+        .get("background")
+        .and_then(|hex| parse_hex_rgb(hex))
+    {
+        if let Some(asset_ink) = meta
+            .palette_tokens
+            .get("primary_ink")
+            .and_then(|hex| parse_hex_rgb(hex))
+        {
+            let internal_ratio = contrast_ratio(asset_ink, asset_bg);
+            if internal_ratio + 1e-6 < WCAG_AA_NORMAL {
+                diagnostics.push(Diagnostic {
+                    code: DiagnosticCode::Contrast,
+                    severity: Severity::Warning,
+                    target: Some(target.to_owned()),
+                    location: Some(Location {
+                        page: Some(page_num),
+                        line: img_line,
+                        bbox: Some([img_bbox.x0, img_bbox.y0, img_bbox.x1, img_bbox.y1]),
+                    }),
+                    message: format!(
+                        "Sidecar palette_tokens for `{rel}` report low internal contrast ({internal_ratio:.2}:1 < 4.5:1)."
+                    ),
+                    measured: Some((internal_ratio * 100.0).round() / 100.0),
+                    limit: Some(WCAG_AA_NORMAL),
+                    hint: Some(String::from(
+                        "Adjust foreground/background tokens in the producing Sculta tool.",
+                    )),
+                });
+            }
+        }
+
+        if extracted.has_doc_setup {
+            let doc_surface = if extracted.config.theme == "slate-dark" {
+                [30, 41, 59]
+            } else {
+                [255, 255, 255]
+            };
+            let delta_lum = (relative_luminance(asset_bg) - relative_luminance(doc_surface)).abs();
+            if delta_lum > 0.65 {
+                diagnostics.push(Diagnostic {
+                    code: DiagnosticCode::AssetIntegrity,
+                    severity: Severity::Warning,
+                    target: Some(target.to_owned()),
+                    location: Some(Location {
+                        page: Some(page_num),
+                        line: img_line,
+                        bbox: Some([img_bbox.x0, img_bbox.y0, img_bbox.x1, img_bbox.y1]),
+                    }),
+                    message: format!(
+                        "Asset `{rel}` sidecar background clashes with document theme `{}` (luminance delta {delta_lum:.2}).",
+                        extracted.config.theme
+                    ),
+                    measured: Some((delta_lum * 100.0).round() / 100.0),
+                    limit: Some(0.65),
+                    hint: Some(format!(
+                        "Re-export `{rel}` matching theme `{}` or switch document theme.",
+                        extracted.config.theme
+                    )),
+                });
+            }
+        }
+    }
+}
+
+fn parse_hex_rgb(raw: &str) -> Option<[u8; 3]> {
+    let hex = raw.trim().strip_prefix('#')?;
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+            Some([r * 17, g * 17, b * 17])
+        }
+        6 | 8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some([r, g, b])
+        }
+        _ => None,
     }
 }
 

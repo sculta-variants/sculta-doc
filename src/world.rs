@@ -1,11 +1,15 @@
-//! Embedded Typst `World` implementation with deterministic fonts and virtual
-//! `@sculta/doc:0.1` package loading.
+//! Embedded Typst `World` implementation with curated OFL open fonts,
+//! virtual `@sculta/doc:0.1.0` package loading, root-jailed local assets, and
+//! deterministic UTC date resolution.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use sculta_core::meta::sha256_hex;
 use typst::diag::{FileError, FileResult, SourceDiagnostic};
 use typst::foundations::{Bytes, Datetime, Duration};
 use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
@@ -14,7 +18,7 @@ use typst::utils::LazyHash;
 use typst::{Library, LibraryExt, World};
 use typst_layout::PagedDocument;
 
-/// Embedded `@sculta/doc:0.1` standard library source.
+/// Embedded `@sculta/doc:0.1.0` standard library source.
 pub const STDLIB_SRC: &str = include_str!("../stdlib/sculta-doc.typ");
 
 const STDLIB_MANIFEST: &str = "\
@@ -23,9 +27,26 @@ name = \"doc\"\n\
 version = \"0.1.0\"\n\
 entrypoint = \"lib.typ\"\n";
 
+const BUNDLED_FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/IBMPlexSans-Regular.otf"),
+    include_bytes!("../assets/fonts/IBMPlexSans-Italic.otf"),
+    include_bytes!("../assets/fonts/IBMPlexSans-Medium.otf"),
+    include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.otf"),
+    include_bytes!("../assets/fonts/IBMPlexSans-Bold.otf"),
+    include_bytes!("../assets/fonts/IBMPlexSans-BoldItalic.otf"),
+    include_bytes!("../assets/fonts/IBMPlexSerif-Regular.otf"),
+    include_bytes!("../assets/fonts/IBMPlexSerif-Italic.otf"),
+    include_bytes!("../assets/fonts/IBMPlexSerif-Bold.otf"),
+    include_bytes!("../assets/fonts/IBMPlexSerif-BoldItalic.otf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Italic.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf"),
+];
+
 struct EmbeddedFonts {
     book: LazyHash<FontBook>,
     fonts: Vec<Font>,
+    families: Vec<String>,
 }
 
 static EMBEDDED_FONTS: OnceLock<EmbeddedFonts> = OnceLock::new();
@@ -33,23 +54,155 @@ static EMBEDDED_FONTS: OnceLock<EmbeddedFonts> = OnceLock::new();
 fn embedded_fonts() -> &'static EmbeddedFonts {
     EMBEDDED_FONTS.get_or_init(|| {
         let mut fonts = Vec::new();
+        for data in BUNDLED_FONTS {
+            for font in Font::iter(Bytes::new(*data)) {
+                fonts.push(font);
+            }
+        }
         for data in typst_assets::fonts() {
             for font in Font::iter(Bytes::new(data)) {
                 fonts.push(font);
             }
         }
+        let families: Vec<String> = fonts
+            .iter()
+            .map(|f| f.info().family.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let book = LazyHash::new(FontBook::from_fonts(&fonts));
-        EmbeddedFonts { book, fonts }
+        EmbeddedFonts {
+            book,
+            fonts,
+            families,
+        }
     })
 }
 
-/// Returns the number of embedded deterministic fonts bundled in the binary.
+/// Returns the number of embedded deterministic font faces bundled in the binary.
 #[must_use]
 pub fn embedded_font_count() -> usize {
     embedded_fonts().fonts.len()
 }
 
-/// Result of compiling Typst source via [`compile_source`].
+/// Returns the sorted list of unique embedded font family names bundled in the binary.
+#[must_use]
+pub fn embedded_font_families() -> Vec<String> {
+    embedded_fonts().families.clone()
+}
+
+/// Parses an ISO-8601 UTC date (`YYYY-MM-DD`) into a Typst [`Datetime`].
+pub fn parse_iso_date(raw: &str) -> Result<Datetime, String> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return Err(format!("invalid ISO date `{raw}` (expected `YYYY-MM-DD`)"));
+    }
+    let year: i32 = trimmed[0..4]
+        .parse()
+        .map_err(|_| format!("invalid year in date `{raw}`"))?;
+    let month: u8 = trimmed[5..7]
+        .parse()
+        .map_err(|_| format!("invalid month in date `{raw}`"))?;
+    let day: u8 = trimmed[8..10]
+        .parse()
+        .map_err(|_| format!("invalid day in date `{raw}`"))?;
+    Datetime::from_ymd(year, month, day)
+        .ok_or_else(|| format!("calendar date `{raw}` does not exist"))
+}
+
+/// Formats a Typst [`Datetime`] as `YYYY-MM-DD`.
+#[must_use]
+pub fn format_iso_date(dt: Datetime) -> String {
+    let y = dt.year().unwrap_or(2026);
+    let m = dt.month().unwrap_or(1);
+    let d = dt.day().unwrap_or(1);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Resolves the current UTC calendar date (honoring `SOURCE_DATE_EPOCH` if set).
+#[must_use]
+pub fn current_utc_date() -> Datetime {
+    let secs = std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| i64::try_from(d.as_secs()).unwrap_or(1_767_225_600))
+                .unwrap_or(1_767_225_600)
+        });
+    let days = secs.div_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    Datetime::from_ymd(year, month, day).unwrap_or_else(|| {
+        Datetime::from_ymd(2026, 1, 1)
+            .unwrap_or_else(|| Datetime::from_ymd(2000, 1, 1).expect("valid fallback date"))
+    })
+}
+
+/// Howard Hinnant's civil-from-days algorithm (`1970-01-01` = day `0`).
+const fn civil_from_days(z: i64) -> (i32, u8, u8) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year as i32, m as u8, d as u8)
+}
+
+/// Resolves `rel_path` strictly inside canonicalized `root_dir`, rejecting traversal escapes.
+pub fn resolve_contained_path(root_dir: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() {
+        return Err(String::from("empty relative path"));
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return Err(format!("absolute path `{trimmed}` escapes root directory"));
+    }
+    let vpath =
+        VirtualPath::new(trimmed).map_err(|e| format!("invalid path `{trimmed}`: {e:?}"))?;
+    let canonical_root = fs::canonicalize(root_dir)
+        .map_err(|e| format!("failed to resolve root `{}`: {e}", root_dir.display()))?;
+    let realized = vpath
+        .realize(&canonical_root)
+        .map_err(|_| format!("path `{trimmed}` escapes root directory"))?;
+    let canonical = fs::canonicalize(&realized)
+        .map_err(|e| format!("failed to resolve `{}`: {e}", realized.display()))?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(format!("path `{trimmed}` escapes root directory"));
+    }
+    Ok(canonical)
+}
+
+/// Computes a deterministic SHA-256 digest over sorted accessed external assets and includes.
+#[must_use]
+pub fn compute_assets_digest(accessed_assets: &BTreeMap<String, String>) -> Option<String> {
+    if accessed_assets.is_empty() {
+        return None;
+    }
+    let mut manifest = String::new();
+    for (path, hash) in accessed_assets {
+        let _ = writeln!(manifest, "{path}:{hash}");
+    }
+    Some(sha256_hex(manifest.as_bytes()))
+}
+
+/// Compilation options passed to [`compile_source_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct CompileOptions<'a> {
+    /// Optional canonical asset/include root directory.
+    pub root_dir: Option<&'a Path>,
+    /// Optional explicit UTC date returned by Typst `#datetime.today()`.
+    pub today: Option<Datetime>,
+}
+
+/// Result of compiling Typst source via [`compile_source_with_options`].
 #[derive(Debug, Clone)]
 pub struct CompileOutput {
     /// Compiled paged document ready for Frame inspection and export.
@@ -60,20 +213,29 @@ pub struct CompileOutput {
     pub warnings: Vec<String>,
     /// Compilation duration in milliseconds.
     pub elapsed_ms: u64,
+    /// UTC date supplied to Typst `#datetime.today()` during this compilation.
+    pub resolved_date: Datetime,
+    /// SHA-256 digests of project `.typ` includes and external assets accessed during compile.
+    pub accessed_assets: BTreeMap<String, String>,
 }
 
-/// Closed-world Typst `World` backed by embedded fonts and virtual `@sculta/doc:0.1`.
+/// Closed-world Typst `World` backed by embedded fonts and virtual `@sculta/doc:0.1.0`.
 pub struct ScultaWorld {
     library: LazyHash<Library>,
     main_id: FileId,
     main_source: Source,
     root_dir: Option<PathBuf>,
     today: Datetime,
+    accessed_files: Mutex<BTreeMap<String, String>>,
 }
 
 impl ScultaWorld {
-    /// Creates a new `ScultaWorld` for `source` and optional asset `root_dir`.
-    pub fn new(source: &str, root_dir: Option<&Path>) -> Result<Self, String> {
+    /// Creates a new `ScultaWorld` for `source` and optional asset `root_dir` / `today`.
+    pub fn new(
+        source: &str,
+        root_dir: Option<&Path>,
+        today: Option<Datetime>,
+    ) -> Result<Self, String> {
         let vpath =
             VirtualPath::new("main.typ").map_err(|e| format!("invalid main vpath: {e:?}"))?;
         let main_id = RootedPath::new(VirtualRoot::Project, vpath).intern();
@@ -84,15 +246,15 @@ impl ScultaWorld {
             ),
             None => None,
         };
-        let today = Datetime::from_ymd(2026, 1, 1)
-            .ok_or_else(|| String::from("invalid deterministic date"))?;
+        let resolved_today = today.unwrap_or_else(current_utc_date);
 
         Ok(Self {
             library: LazyHash::new(Library::default()),
             main_id,
             main_source: Source::new(main_id, source.to_owned()),
             root_dir: canonical_root,
-            today,
+            today: resolved_today,
+            accessed_files: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -131,6 +293,17 @@ impl ScultaWorld {
         }
         Ok(canonical)
     }
+
+    fn record_accessed(&self, id: FileId, bytes: &[u8]) {
+        let key = id
+            .vpath()
+            .get_without_slash()
+            .trim_start_matches('/')
+            .to_owned();
+        if let Ok(mut guard) = self.accessed_files.lock() {
+            guard.insert(key, sha256_hex(bytes));
+        }
+    }
 }
 
 impl World for ScultaWorld {
@@ -163,6 +336,7 @@ impl World for ScultaWorld {
             std::io::ErrorKind::InvalidData => FileError::InvalidUtf8,
             _ => FileError::Other(Some(typst::ecow::eco_format!("{err}"))),
         })?;
+        self.record_accessed(id, text.as_bytes());
         Ok(Source::new(id, text))
     }
 
@@ -184,6 +358,7 @@ impl World for ScultaWorld {
             std::io::ErrorKind::PermissionDenied => FileError::AccessDenied,
             _ => FileError::Other(Some(typst::ecow::eco_format!("{err}"))),
         })?;
+        self.record_accessed(id, &bytes);
         Ok(Bytes::new(bytes))
     }
 
@@ -205,21 +380,43 @@ fn format_diagnostic(diag: &SourceDiagnostic) -> String {
     }
 }
 
-/// Compiles Typst `source` in memory using embedded fonts and `@sculta/doc:0.1`.
+/// Compiles Typst `source` in memory using default [`CompileOptions`] (`root_dir`).
 pub fn compile_source(source: &str, root_dir: Option<&Path>) -> Result<CompileOutput, Vec<String>> {
+    compile_source_with_options(
+        source,
+        &CompileOptions {
+            root_dir,
+            today: None,
+        },
+    )
+}
+
+/// Compiles Typst `source` in memory using embedded fonts, `@sculta/doc:0.1.0`,
+/// and explicit [`CompileOptions`].
+pub fn compile_source_with_options(
+    source: &str,
+    opts: &CompileOptions<'_>,
+) -> Result<CompileOutput, Vec<String>> {
     let start = Instant::now();
-    let world = ScultaWorld::new(source, root_dir).map_err(|e| vec![e])?;
+    let world = ScultaWorld::new(source, opts.root_dir, opts.today).map_err(|e| vec![e])?;
     let warned = typst::compile::<PagedDocument>(&world);
     let warnings = warned.warnings.iter().map(format_diagnostic).collect();
 
     match warned.output {
         Ok(document) => {
             let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let accessed_assets = world
+                .accessed_files
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
             Ok(CompileOutput {
                 document,
                 main_source: world.main_source,
                 warnings,
                 elapsed_ms,
+                resolved_date: world.today,
+                accessed_assets,
             })
         }
         Err(errors) => Err(errors.iter().map(format_diagnostic).collect()),

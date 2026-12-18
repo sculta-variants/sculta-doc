@@ -6,6 +6,9 @@
   theme: "slate-light",
   min_font: 11pt,
   safe_margin: 36pt,
+  version: none,
+  status: "draft",
+  date: none,
   bg: rgb("#f8fafc"),
   surface: rgb("#ffffff"),
   border: rgb("#cbd5e1"),
@@ -61,12 +64,21 @@
   }
 }
 
-#let _container_tag(id, role) = {
-  metadata((
-    sculta_container: true,
-    role: role,
-    sculta_id: if id != none { id } else { "" },
-  ))
+#let _container_tag(id, role, asset-path: none) = {
+  if asset-path != none {
+    metadata((
+      sculta_container: true,
+      role: role,
+      sculta_id: if id != none { id } else { "" },
+      asset_path: asset-path,
+    ))
+  } else {
+    metadata((
+      sculta_container: true,
+      role: role,
+      sculta_id: if id != none { id } else { "" },
+    ))
+  }
 }
 
 #let doc-setup(
@@ -74,15 +86,30 @@
   theme: "slate-light",
   min_font: 11pt,
   safe_margin: 36pt,
+  font: auto,
+  version: none,
+  status: "draft",
+  date: none,
   body,
 ) = {
   let t = _theme_tokens(theme)
   let dims = _page_dims(format)
+  let resolved_font = if font == auto {
+    ("IBM Plex Sans", "Libertinus Serif")
+  } else {
+    font
+  }
+  let version_str = if version != none { str(version) } else { "" }
+  let date_str = if date != none { str(date) } else { "" }
+
   _sculta_state.update((
     format: format,
     theme: theme,
     min_font: min_font,
     safe_margin: safe_margin,
+    version: version_str,
+    status: status,
+    date: date_str,
     bg: t.bg,
     surface: t.surface,
     border: t.border,
@@ -99,9 +126,11 @@
     fill: t.bg,
   )
   set text(
+    font: resolved_font,
     size: min_font,
     fill: t.ink,
   )
+  show raw: set text(font: ("JetBrains Mono", "DejaVu Sans Mono"))
   set par(leading: 0.65em)
   metadata((
     sculta_doc_config: true,
@@ -109,6 +138,9 @@
     theme: theme,
     min_font_pt: min_font.pt(),
     safe_margin_pt: safe_margin.pt(),
+    version: version_str,
+    status: status,
+    date: date_str,
   ))
   body
 }
@@ -294,7 +326,7 @@
 
 #let figure-ref(path, caption: none, fit: "contain", width: 100%, id: none) = {
   block(width: 100%, inset: (y: 4pt))[
-    #_container_tag(id, "figure-ref")
+    #_container_tag(id, "figure-ref", asset-path: path)
     #figure(
       image(path, width: width, fit: fit),
       caption: caption,

@@ -4,15 +4,19 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sculta_core::meta::{BoundsMeta, ProducerMeta, ScultaMeta, SemanticAnchor, sha256_hex};
+use sculta_core::meta::{
+    BoundsMeta, ProducerMeta, ScultaMeta, SemanticAnchor, VersionMeta, sha256_hex,
+};
 use sculta_core::proof::{RgbaImage, compose_contact_sheet, encode_png};
+use typst::foundations::{Datetime, Smart};
 use typst::utils::Scalar;
 use typst_layout::PagedDocument;
-use typst_pdf::PdfOptions;
+use typst_pdf::{PdfOptions, Timestamp};
 use typst_render::RenderOptions;
 use typst_svg::SvgOptions;
 
 use crate::frame::{ExtractedDocument, extract_document};
+use crate::world::parse_iso_date;
 
 /// Selected pages for PNG proof or SVG/PNG export.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,9 +101,48 @@ pub fn resolve_indices(selection: &PageSelection, page_count: usize) -> Vec<usiz
     }
 }
 
-/// Exports the full [`PagedDocument`] as PDF bytes.
+/// Provenance metadata threaded into deterministic PDF headers and `.sculta-meta.json`.
+#[derive(Debug, Clone, Default)]
+pub struct ExportProvenance<'a> {
+    /// Hex SHA-256 of the primary source document.
+    pub source_sha256: &'a str,
+    /// Resolved ISO-8601 UTC date (`YYYY-MM-DD`).
+    pub resolved_date: &'a str,
+    /// True when this version is locked in a `.sculta-lock.json` lockfile or declared final.
+    pub finalized: bool,
+}
+
+/// Exports the full [`PagedDocument`] as PDF bytes with default deterministic options.
 pub fn export_pdf(doc: &PagedDocument) -> Result<Vec<u8>, String> {
-    typst_pdf::pdf(doc, &PdfOptions::default()).map_err(|errs| {
+    export_pdf_with_options(doc, None, None)
+}
+
+/// Exports the full [`PagedDocument`] as PDF bytes with explicit stable document ID and UTC date.
+pub fn export_pdf_with_options(
+    doc: &PagedDocument,
+    ident: Option<&str>,
+    resolved_date: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let dt = resolved_date
+        .and_then(|d| parse_iso_date(d).ok())
+        .and_then(|d| Datetime::from_ymd_hms(d.year()?, d.month()?, d.day()?, 0, 0, 0))
+        .unwrap_or_else(|| Datetime::from_ymd_hms(2026, 1, 1, 0, 0, 0).expect("valid fixed date"));
+
+    let opts = PdfOptions {
+        ident: match ident {
+            Some(id) => Smart::Custom(id.to_owned()),
+            None => Smart::Auto,
+        },
+        creator: Smart::Custom(Some(format!(
+            "{} {}",
+            crate::TOOL_NAME,
+            env!("CARGO_PKG_VERSION")
+        ))),
+        timestamp: Some(Timestamp::new_utc(dt)),
+        ..PdfOptions::default()
+    };
+
+    typst_pdf::pdf(doc, &opts).map_err(|errs| {
         errs.iter()
             .map(|d| d.message.as_str())
             .collect::<Vec<_>>()
@@ -158,12 +201,18 @@ pub fn render_png_proof(
         return encode_png(&img).map_err(|e| e.to_string());
     }
 
-    let cell_px = (max_size_px / 2).clamp(240, 900);
+    let cols = if indices.len() <= 1 {
+        1
+    } else if indices.len() <= 4 {
+        2
+    } else {
+        3
+    };
+    let cell_px = (max_size_px / u32::try_from(cols).unwrap_or(2)).clamp(220, 900);
     let mut frames = Vec::with_capacity(indices.len());
     for idx in indices {
         frames.push(render_page_rgba(doc, idx, cell_px)?);
     }
-    let cols = if frames.len() <= 1 { 1 } else { 2 };
     let sheet = compose_contact_sheet(&frames, cols, 16, [241, 245, 249, 255])
         .map_err(|e| e.to_string())?;
     encode_png(&sheet).map_err(|e| e.to_string())
@@ -172,7 +221,7 @@ pub fn render_png_proof(
 fn build_sidecar_meta(
     doc: &PagedDocument,
     extracted: &ExtractedDocument,
-    source: &str,
+    prov: &ExportProvenance<'_>,
     artifact_path: &Path,
     format: &str,
     intrinsic_px: Option<[u32; 2]>,
@@ -245,12 +294,27 @@ fn build_sidecar_meta(
         .map(str::to_owned)
         .unwrap_or_else(|| artifact_path.display().to_string());
 
+    let document_version = if extracted.has_doc_setup || extracted.config.version.is_some() {
+        Some(VersionMeta {
+            version: extracted
+                .config
+                .version
+                .clone()
+                .unwrap_or_else(|| String::from("0.0.0-draft")),
+            status: extracted.config.status.clone(),
+            date: prov.resolved_date.to_owned(),
+            finalized: prov.finalized,
+        })
+    } else {
+        None
+    };
+
     ScultaMeta {
         schema_version: String::from(sculta_core::meta::SCHEMA_VERSION),
         producer: ProducerMeta {
             tool: String::from(crate::TOOL_NAME),
             version: String::from(env!("CARGO_PKG_VERSION")),
-            source_sha256: sha256_hex(source.as_bytes()),
+            source_sha256: prov.source_sha256.to_owned(),
         },
         artifact_path: artifact_name,
         format: String::from(format),
@@ -261,13 +325,14 @@ fn build_sidecar_meta(
         safe_zones: Vec::new(),
         timing_cues: Vec::new(),
         keepouts_3d: Vec::new(),
+        document_version,
     }
 }
 
 struct SidecarContext<'a> {
     doc: &'a PagedDocument,
     extracted: &'a ExtractedDocument,
-    source: &'a str,
+    prov: &'a ExportProvenance<'a>,
     emit_meta: bool,
 }
 
@@ -284,7 +349,7 @@ fn maybe_write_sidecar(
     let meta = build_sidecar_meta(
         ctx.doc,
         ctx.extracted,
-        ctx.source,
+        ctx.prov,
         out_path,
         format,
         intrinsic_px,
@@ -317,6 +382,25 @@ pub fn write_export(
     size: u32,
     emit_meta: bool,
 ) -> Result<ExportArtifact, String> {
+    let source_sha256 = sha256_hex(source.as_bytes());
+    let prov = ExportProvenance {
+        source_sha256: &source_sha256,
+        resolved_date: "2026-01-01",
+        finalized: false,
+    };
+    write_export_with_provenance(doc, extracted, &prov, out_path, pages, size, emit_meta)
+}
+
+/// Writes an exported artifact (`.pdf`, `.svg`, or `.png`) with explicit [`ExportProvenance`].
+pub fn write_export_with_provenance(
+    doc: &PagedDocument,
+    extracted: Option<&ExtractedDocument>,
+    prov: &ExportProvenance<'_>,
+    out_path: &Path,
+    pages: Option<&str>,
+    size: u32,
+    emit_meta: bool,
+) -> Result<ExportArtifact, String> {
     let ext = out_path
         .extension()
         .and_then(|e| e.to_str())
@@ -336,7 +420,7 @@ pub fn write_export(
     let ctx = SidecarContext {
         doc,
         extracted: extracted_ref,
-        source,
+        prov,
         emit_meta,
     };
     let mut written_paths = Vec::new();
@@ -345,7 +429,14 @@ pub fn write_export(
     match ext.as_str() {
         "pdf" => {
             ensure_parent_dir(out_path)?;
-            let bytes = export_pdf(doc)?;
+            let version_label = extracted_ref.config.version.as_deref().unwrap_or("draft");
+            let pdf_ident = format!(
+                "{}:{}:{}",
+                crate::TOOL_NAME,
+                version_label,
+                prov.source_sha256
+            );
+            let bytes = export_pdf_with_options(doc, Some(&pdf_ident), Some(prov.resolved_date))?;
             fs::write(out_path, bytes)
                 .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
             written_paths.push(out_path.to_path_buf());

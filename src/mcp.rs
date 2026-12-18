@@ -1,5 +1,7 @@
 //! 4-tool stdio MCP server implementation for `sculta-doc` (`<= 950` schema tokens).
 
+use std::path::PathBuf;
+
 use sculta_core::mcp::{ExitCode, McpBackend, ToolCallResult, ToolDef};
 use sculta_core::proof::DEFAULT_PROOF_SIZE_PX;
 use sculta_core::tx::TxAction;
@@ -20,11 +22,17 @@ impl Default for ScultaDocMcp {
 }
 
 impl ScultaDocMcp {
-    /// Creates a new `ScultaDocMcp` server instance.
+    /// Creates a new `ScultaDocMcp` server instance with no workspace root jail.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_root(None)
+    }
+
+    /// Creates a new `ScultaDocMcp` server scoped to `root_dir` for local `.typ` and asset paths.
+    #[must_use]
+    pub fn with_root(root_dir: Option<PathBuf>) -> Self {
         Self {
-            session: DocSession::new(),
+            session: DocSession::with_root(root_dir),
         }
     }
 }
@@ -53,7 +61,8 @@ impl McpBackend for ScultaDocMcp {
                         "lint": { "type": "boolean" },
                         "out": { "type": "array", "items": { "type": "string" } },
                         "pages": { "type": "string" },
-                        "size": { "type": "integer" }
+                        "size": { "type": "integer" },
+                        "date": { "type": "string" }
                     },
                     "required": ["code"]
                 }),
@@ -71,22 +80,23 @@ impl McpBackend for ScultaDocMcp {
                         "target": { "type": "string" },
                         "topic": {
                             "type": "string",
-                            "enum": ["primitives", "themes", "layouts", "lints", "sidecars"]
+                            "enum": ["primitives", "themes", "layouts", "lints", "sidecars", "versioning"]
                         }
                     }
                 }),
             },
             ToolDef {
                 name: "tx",
-                description: String::from("Copy-on-write state snapshots."),
+                description: String::from("Copy-on-write snapshots and version finalization."),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["checkpoint", "rollback", "undo", "reset"]
+                            "enum": ["checkpoint", "rollback", "undo", "reset", "finalize"]
                         },
-                        "tag": { "type": "string" }
+                        "tag": { "type": "string" },
+                        "date": { "type": "string" }
                     },
                     "required": ["action"]
                 }),
@@ -129,6 +139,7 @@ impl McpBackend for ScultaDocMcp {
                     })
                     .unwrap_or_default();
                 let pages = args.get("pages").and_then(Value::as_str).map(str::to_owned);
+                let date = args.get("date").and_then(Value::as_str).map(str::to_owned);
                 let size = args
                     .get("size")
                     .and_then(Value::as_u64)
@@ -138,6 +149,8 @@ impl McpBackend for ScultaDocMcp {
                 let outcome = self.session.eval(EvalRequest {
                     code: code.to_owned(),
                     root_dir: None,
+                    date,
+                    lock_path: None,
                     strict,
                     lint,
                     out,
@@ -178,12 +191,25 @@ impl McpBackend for ScultaDocMcp {
                 let Some(action_val) = args.get("action") else {
                     return ToolCallResult::err("missing required field `action`");
                 };
+                let tag = args.get("tag").and_then(Value::as_str).map(str::to_owned);
+                let date = args.get("date").and_then(Value::as_str).map(str::to_owned);
+
+                if action_val.as_str() == Some("finalize") {
+                    return match self.session.finalize(tag, date, None) {
+                        Ok(val) => {
+                            ToolCallResult::ok(serde_json::to_string(&val).unwrap_or_default())
+                        }
+                        Err((_, val)) => {
+                            ToolCallResult::err(serde_json::to_string(&val).unwrap_or_default())
+                        }
+                    };
+                }
+
                 let Ok(action) = serde_json::from_value::<TxAction>(action_val.clone()) else {
                     return ToolCallResult::err(
-                        "invalid `action` (expected checkpoint, rollback, undo, or reset)",
+                        "invalid `action` (expected checkpoint, rollback, undo, reset, or finalize)",
                     );
                 };
-                let tag = args.get("tag").and_then(Value::as_str).map(str::to_owned);
                 match self.session.tx(action, tag) {
                     Ok(status) => {
                         ToolCallResult::ok(serde_json::to_string(&status).unwrap_or_default())

@@ -8,7 +8,7 @@ use typst::foundations::{Dict, Value};
 use typst::introspection::{Location as TypstLocation, MetadataElem, Tag};
 use typst::layout::{Frame, FrameItem, FrameKind, GroupItem, Point, Transform};
 use typst::syntax::{Source, Span};
-use typst::visualize::{Color, Geometry, ImageFormat, ImageKind, Paint};
+use typst::visualize::{Color, Geometry, ImageFormat, Paint};
 use typst_layout::PagedDocument;
 
 const OCCUPANCY_GRID_DIM: usize = 64;
@@ -25,6 +25,12 @@ pub struct DocConfigMeta {
     pub min_font_pt: f64,
     /// Configured safe page margin in typographic points.
     pub safe_margin_pt: f64,
+    /// Declared document version string when provided in `#doc-setup`.
+    pub version: Option<String>,
+    /// Document lifecycle status (`"draft"` or `"final"`).
+    pub status: String,
+    /// Pinned ISO date (`YYYY-MM-DD`) declared in `#doc-setup`, if any.
+    pub date: Option<String>,
 }
 
 impl Default for DocConfigMeta {
@@ -34,6 +40,9 @@ impl Default for DocConfigMeta {
             theme: String::from("custom"),
             min_font_pt: 8.5,
             safe_margin_pt: 0.0,
+            version: None,
+            status: String::from("draft"),
+            date: None,
         }
     }
 }
@@ -46,6 +55,8 @@ pub struct ContainerRecord {
     pub id: String,
     /// Semantic container role name.
     pub role: String,
+    /// Relative asset path when tagged by `#figure-ref`.
+    pub asset_path: Option<String>,
     /// 1-based page number.
     pub page: u32,
     /// Page-space bounding rectangle in points.
@@ -104,6 +115,8 @@ pub struct ShapeLeaf {
     pub bbox: Rect2D,
     /// Solid fill RGBA color if present.
     pub fill_rgba: Option<[u8; 4]>,
+    /// True when shape fill uses a non-solid gradient or tiling pattern.
+    pub has_complex_fill: bool,
     /// Solid stroke RGBA color if present.
     pub stroke_rgba: Option<[u8; 4]>,
     /// Stroke thickness in points (`0.0` if unstroked).
@@ -116,7 +129,7 @@ pub struct ShapeLeaf {
     pub owns_container_id: Option<String>,
 }
 
-/// Flattened image leaf with intrinsic size and optional PNG bytes for contrast sampling.
+/// Flattened image leaf with intrinsic size and optional `#figure-ref` asset path.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageLeaf {
     /// Sequential per-page leaf index.
@@ -133,8 +146,8 @@ pub struct ImageLeaf {
     pub intrinsic_h: f64,
     /// True for raster formats (PNG, JPEG, GIF, WebP); false for vector (SVG, PDF).
     pub is_raster: bool,
-    /// Raw PNG bytes when the raster image is PNG-encoded.
-    pub raster_png_bytes: Option<Vec<u8>>,
+    /// Relative asset path recorded by `#figure-ref` when inside one.
+    pub asset_path: Option<String>,
     /// Enclosing semantic container ID.
     pub container_id: Option<String>,
     /// 1-based source line in the main document, when resolvable.
@@ -152,6 +165,8 @@ pub struct ExtractedPage {
     pub height_pt: f64,
     /// Opaque page background RGBA color.
     pub page_bg_rgba: [u8; 4],
+    /// True when page fill uses a gradient or tiling paint.
+    pub page_bg_complex: bool,
     /// Slide or section-page role if tagged on this page.
     pub slide_role: Option<String>,
     /// Slide identifier if explicitly specified.
@@ -206,9 +221,11 @@ pub fn extract_document(doc: &PagedDocument, main_source: Option<&Source>) -> Ex
         let page_num = u32::try_from(idx + 1).unwrap_or(u32::MAX);
         let width_pt = page.frame.width().to_pt();
         let height_pt = page.frame.height().to_pt();
-        let page_bg_rgba = page
-            .fill_or_white()
-            .and_then(|p| paint_to_rgba(&p))
+        let page_fill = page.fill_or_white();
+        let page_bg_complex = matches!(page_fill, Some(Paint::Gradient(_) | Paint::Tiling(_)));
+        let page_bg_rgba = page_fill
+            .as_ref()
+            .and_then(paint_to_rgba)
             .map(|c| composite_rgba_over_opaque(c, [255, 255, 255, 255]))
             .unwrap_or([255, 255, 255, 255]);
 
@@ -237,6 +254,7 @@ pub fn extract_document(doc: &PagedDocument, main_source: Option<&Source>) -> Ex
             width_pt,
             height_pt,
             page_bg_rgba,
+            page_bg_complex,
             slide_role: walker.slide_role,
             slide_id: walker.slide_id,
             whitespace_ratio: 1.0,
@@ -285,7 +303,15 @@ fn scan_doc_config(frame: &Frame, config: &mut DocConfigMeta, found: &mut bool) 
 struct ActiveContainer {
     id: String,
     role: String,
+    asset_path: Option<String>,
     bbox: Rect2D,
+}
+
+struct ContainerTagMatch {
+    role: String,
+    id: String,
+    asset_path: Option<String>,
+    location: TypstLocation,
 }
 
 struct PageWalker<'a> {
@@ -359,20 +385,23 @@ impl PageWalker<'_> {
             clip_rect
         };
 
-        let maybe_tag = find_container_tag(&group.frame, &self.seen_container_tags);
-        if let Some((role, explicit_id, loc)) = maybe_tag {
-            self.seen_container_tags.insert(loc);
+        if let Some(tag) = find_container_tag(&group.frame, &self.seen_container_tags) {
+            self.seen_container_tags.insert(tag.location);
             self.role_seq += 1;
-            let id = if explicit_id.is_empty() {
-                format!("slide_{:02}.{role}_{:02}", self.page_num, self.role_seq)
+            let id = if tag.id.is_empty() {
+                format!(
+                    "slide_{:02}.{}_{:02}",
+                    self.page_num, tag.role, self.role_seq
+                )
             } else {
-                explicit_id
+                tag.id
             };
             let parent_id = self.container_stack.last().map(|c| c.id.clone());
             let z_index = self.z_counter;
             self.containers.push(ContainerRecord {
                 id: id.clone(),
-                role: role.clone(),
+                role: tag.role.clone(),
+                asset_path: tag.asset_path.clone(),
                 page: self.page_num,
                 bbox: group_bbox,
                 parent_id,
@@ -382,7 +411,8 @@ impl PageWalker<'_> {
             });
             self.container_stack.push(ActiveContainer {
                 id,
-                role,
+                role: tag.role,
+                asset_path: tag.asset_path,
                 bbox: group_bbox,
             });
             let active_idx = self.container_stack.len() - 1;
@@ -512,6 +542,7 @@ impl PageWalker<'_> {
         self.z_counter += 1;
 
         let fill_rgba = shape.fill.as_ref().and_then(paint_to_rgba);
+        let has_complex_fill = matches!(shape.fill, Some(Paint::Gradient(_) | Paint::Tiling(_)));
         let stroke_rgba = shape
             .stroke
             .as_ref()
@@ -538,6 +569,7 @@ impl PageWalker<'_> {
             z_index,
             bbox,
             fill_rgba,
+            has_complex_fill,
             stroke_rgba,
             stroke_width_pt,
             is_line,
@@ -565,20 +597,10 @@ impl PageWalker<'_> {
         self.z_counter += 1;
 
         let is_raster = matches!(image.format(), ImageFormat::Raster(_));
-        let raster_png_bytes = match image.kind() {
-            ImageKind::Raster(raster) => {
-                let raw = raster.data().as_slice();
-                if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
-                    Some(raw.to_vec())
-                } else {
-                    None
-                }
-            }
-            ImageKind::Svg(_) | ImageKind::Pdf(_) => None,
-        };
-
         let line = resolve_line(self.main_source, span);
-        let container_id = self.container_stack.last().map(|c| c.id.clone());
+        let active = self.container_stack.last();
+        let container_id = active.map(|c| c.id.clone());
+        let asset_path = active.and_then(|c| c.asset_path.clone());
 
         self.images.push(ImageLeaf {
             id: self.images.len(),
@@ -588,17 +610,14 @@ impl PageWalker<'_> {
             intrinsic_w: image.width(),
             intrinsic_h: image.height(),
             is_raster,
-            raster_png_bytes,
+            asset_path,
             container_id,
             line,
         });
     }
 }
 
-fn find_container_tag(
-    frame: &Frame,
-    seen: &HashSet<TypstLocation>,
-) -> Option<(String, String, TypstLocation)> {
+fn find_container_tag(frame: &Frame, seen: &HashSet<TypstLocation>) -> Option<ContainerTagMatch> {
     // Check direct metadata items in this frame first.
     if let Some(hit) = direct_container_tag(frame, seen) {
         return Some(hit);
@@ -619,21 +638,24 @@ fn find_container_tag(
     None
 }
 
-fn direct_container_tag(
-    frame: &Frame,
-    seen: &HashSet<TypstLocation>,
-) -> Option<(String, String, TypstLocation)> {
+fn direct_container_tag(frame: &Frame, seen: &HashSet<TypstLocation>) -> Option<ContainerTagMatch> {
     for (_, item) in frame.items() {
         if let FrameItem::Tag(Tag::Start(content, _)) = item
             && let Some(meta) = content.to_packed::<MetadataElem>()
             && let Value::Dict(dict) = &meta.value
             && dict_bool(dict, "sculta_container") == Some(true)
-            && let Some(loc) = content.location()
-            && !seen.contains(&loc)
+            && let Some(location) = content.location()
+            && !seen.contains(&location)
         {
             let role = dict_str(dict, "role")?;
             let id = dict_str(dict, "sculta_id").unwrap_or_default();
-            return Some((role, id, loc));
+            let asset_path = dict_str(dict, "asset_path").filter(|s| !s.trim().is_empty());
+            return Some(ContainerTagMatch {
+                role,
+                id,
+                asset_path,
+                location,
+            });
         }
     }
     None
@@ -658,6 +680,15 @@ fn apply_doc_config_dict(dict: &Dict, config: &mut DocConfigMeta) {
     }
     if let Some(safe_margin) = dict_f64(dict, "safe_margin_pt") {
         config.safe_margin_pt = safe_margin;
+    }
+    if let Some(ver) = dict_str(dict, "version").filter(|s| !s.trim().is_empty()) {
+        config.version = Some(ver);
+    }
+    if let Some(status) = dict_str(dict, "status").filter(|s| !s.trim().is_empty()) {
+        config.status = status;
+    }
+    if let Some(date) = dict_str(dict, "date").filter(|s| !s.trim().is_empty()) {
+        config.date = Some(date);
     }
 }
 
