@@ -9,6 +9,7 @@ use sculta_core::mcp::{ExitCode, serve_stdio};
 use sculta_core::meta::lock_path_for;
 use sculta_core::proof::DEFAULT_PROOF_SIZE_PX;
 use sculta_doc::TOOL_NAME;
+use sculta_doc::bench::{BenchOptions, run_bench};
 use sculta_doc::mcp::ScultaDocMcp;
 use sculta_doc::session::{DocSession, EvalRequest, ExportRequest, InspectRequest};
 
@@ -141,13 +142,22 @@ enum Commands {
         #[arg(long, value_name = "DIR")]
         root: Option<PathBuf>,
     },
-    /// Run Gate 1 benchmark suite (housed in sculta-bench; wired in Week 4)
+    /// Run Gate benchmark suite paired with an independent external oracle
     Bench {
         /// Benchmark suite JSON path
         suite: PathBuf,
-        /// Optional benchmark report output path
+        /// Optional benchmark report JSON output path
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Number of warm iterations per task
+        #[arg(long, default_value_t = 5)]
+        runs: usize,
+        /// Optional explicit external oracle script path overriding suite.oracle
+        #[arg(long)]
+        oracle: Option<PathBuf>,
+        /// Skip external oracle execution (internal compile + lint timing only)
+        #[arg(long)]
+        skip_oracle: bool,
     },
 }
 
@@ -453,14 +463,27 @@ fn run() -> ExitCode {
             }
             ExitCode::Success
         }
-        Commands::Bench { suite, out } => {
-            eprintln!(
-                "{TOOL_NAME}: benchmark runner for `{}`{} is wired in Stage 1 Week 4 (see sculta-bench).",
-                suite.display(),
-                out.map(|p| format!(" -> `{}`", p.display()))
-                    .unwrap_or_default()
-            );
-            ExitCode::CliIoError
+        Commands::Bench {
+            suite,
+            out,
+            runs,
+            oracle,
+            skip_oracle,
+        } => {
+            let outcome = run_bench(&BenchOptions {
+                suite_path: suite,
+                out_path: out,
+                runs,
+                oracle_path: oracle,
+                skip_oracle,
+            });
+            let pretty = serde_json::to_string_pretty(&outcome.json).unwrap_or_default();
+            if outcome.exit_code == ExitCode::Success {
+                println!("{pretty}");
+            } else {
+                eprintln!("{pretty}");
+            }
+            outcome.exit_code
         }
     }
 }

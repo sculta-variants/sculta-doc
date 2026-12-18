@@ -3,6 +3,7 @@
 //!
 //! Stage 1 deliverable specified in `docs/01-sculta-doc-brief.md`.
 
+pub mod bench;
 pub mod frame;
 pub mod lint;
 pub mod mcp;

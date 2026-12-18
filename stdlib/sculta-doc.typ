@@ -130,7 +130,7 @@
     size: min_font,
     fill: t.ink,
   )
-  show raw: set text(font: ("JetBrains Mono", "DejaVu Sans Mono"))
+  show raw: set text(font: ("JetBrains Mono", "DejaVu Sans Mono"), size: 1.2em)
   set par(leading: 0.65em)
   metadata((
     sculta_doc_config: true,
@@ -236,7 +236,7 @@
     )[
       #_container_tag(id, "card")
       #if title != none {
-        text(size: 13pt, weight: "bold", fill: cfg.ink, title)
+        text(size: calc.max(13pt, cfg.min_font * 1.15), weight: "bold", fill: cfg.ink, title)
         v(6pt)
       }
       #body
@@ -258,7 +258,7 @@
       #text(size: 22pt, weight: "bold", fill: cfg.accent, value)
       #if label != "" {
         v(3pt)
-        text(size: 11pt, fill: cfg.muted, label)
+        text(size: cfg.min_font, fill: cfg.muted, label)
       }
     ]
   }
