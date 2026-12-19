@@ -89,7 +89,7 @@ enum Commands {
         /// Filter to semantic target identifier
         #[arg(long)]
         target: Option<String>,
-        /// Lazy stdlib reference topic (primitives|themes|layouts|lints|sidecars|versioning)
+        /// Lazy stdlib reference topic (recipes|primitives|themes|layouts|lints|sidecars|versioning)
         #[arg(long)]
         topic: Option<String>,
         /// Emit JSON output
