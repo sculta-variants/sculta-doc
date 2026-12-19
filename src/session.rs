@@ -1186,25 +1186,27 @@ pub fn topic_reference(topic: &str) -> Value {
     match topic {
         "recipes" => json!({
             "topic": "recipes",
-            "workflow": "Write full doc once -> eval(code: ..., out: [\"output.pdf\", \"proof_grid.png\"], pages: \"grid\", strict: true). View proof_grid.png once; fix any lint error and re-run.",
+            "workflow": "Write full doc once -> eval(code: ..., out: [\"output.pdf\", \"proof_grid.png\"], pages: \"grid\", strict: true). CLI `sculta-doc eval` is strict by default (--strict is accepted as a no-op). View proof_grid.png once; fix any lint error and re-run.",
             "gotchas": [
                 "In markup ([...]), write \\$2.4M (single backslash); in quoted strings (\"...\"), write plain \"$2.4M\" with no backslash.",
                 "Prefer #cols(widths: (45fr, 55fr))[left][right] (percentage ratios like (45%, 55%) are auto-normalized to fr).",
                 "One #slide owns exactly 1 physical page; split dense slides rather than shrinking fonts below floor.",
+                "#cover-slide supports kicker, title, subtitle, meta, tag, and optional highlights: (\"Item 1\", \"Item 2\", \"Item 3\").",
+                "Pair tall figures with #metric + #card so columns fill evenly without empty lower bands.",
                 "poster-a1 enforces single_sheet: true by default (opt out with single_sheet: false).",
                 "Prefer #bar-chart, #timeline, #badge, #table-clean(variant: \"minimal\"), and #card(variant: \"flat\") over hand-drawn boxes.",
                 "On dark themes (slate-dark, midnight-dark), prefer *_dark.svg assets or #figure-ref(..., frame: true)."
             ],
             "budgets_usable_pt": {
-                "deck-16x9": "888 x 365pt body (safe_margin 36pt, body 13pt, title 26pt, floor 11pt, 22pt footer reserved, ~4-5 bullets/card)",
-                "deck-4x3": "728 x 448pt body (safe_margin 36pt, body 13pt, title 24pt, floor 11pt)",
-                "letter": "516 x 696pt body (safe_margin 48pt, body 10pt, floor 8.5pt)",
-                "a4": "499 x 746pt body (safe_margin 48pt, body 10pt, floor 8.5pt)",
+                "deck-16x9": "888 x 365pt body (safe_margin 36pt, body 13.5pt, title 27pt, floor 11pt, 22pt footer reserved, ~4-5 bullets/card)",
+                "deck-4x3": "728 x 448pt body (safe_margin 36pt, body 13.5pt, title 25pt, floor 11pt)",
+                "letter": "516 x 670pt body (safe_margin 48pt, body 10.5pt, floor 8.5pt, 26pt running footer reserved)",
+                "a4": "499 x 719pt body (safe_margin 48pt, body 10.5pt, floor 8.5pt, 26pt running footer reserved)",
                 "poster-a1": "1571 x 2271pt body (safe_margin 56pt, body 19pt, floor 14pt)"
             },
             "skeletons": {
-                "deck-16x9": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format: \"deck-16x9\", theme: \"slate-light\", footer: \"Deck Title\")[\n  #cover-slide(kicker: \"Topic\", title: \"Main Title\", subtitle: \"One-line thesis\", meta: \"Team\")\n  #slide(kicker: \"Data\", title: \"Key Results\")[\n    #cols(gutter: 18pt, widths: (42fr, 58fr))[\n      #stack(gap: 10pt)[#metric(\"4.2 ms\", label: \"Eval p50\", delta: \"214x\", tone: \"success\") #card(title: \"Takeaway\", variant: \"flat\", accent: \"accent\")[Concise point.]]\n    ][#bar-chart(title: \"Latency\", items: ((label: \"Sculta-Doc\", value: 4.2, display: \"4.2 ms\", tone: \"success\"), (label: \"Chrome\", value: 899, display: \"899 ms\", tone: \"danger\")))]\n  ]\n]",
-                "letter": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format: \"letter\", theme: \"editorial-light\")[\n  = Brief Title\n  #callout(tone: \"info\", title: \"Decision\")[Executive summary.]\n  #table-clean(headers: (\"Option\", \"Cost\", \"Status\"), rows: ((\"A\", \"\\$10k\", \"Approved\"),), align: (left, right, right))\n]",
+                "deck-16x9": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format: \"deck-16x9\", theme: \"slate-light\", footer: \"Deck Title\")[\n  #cover-slide(kicker: \"Topic\", title: \"Main Title\", subtitle: \"One-line thesis\", meta: \"Team\", highlights: (\"200x faster\", \"20/20 oracle\", \"Zero-ML lint\"))\n  #slide(kicker: \"Data\", title: \"Key Results\")[\n    #cols(gutter: 18pt, widths: (42fr, 58fr))[\n      #stack(gap: 10pt)[#metric(\"4.8 ms\", label: \"Eval p50\", delta: \"200x\", tone: \"success\") #card(title: \"Takeaway\", variant: \"flat\", accent: \"accent\")[Concise point.]]\n    ][#bar-chart(title: \"Latency\", items: ((label: \"Sculta-Doc\", value: 4.8, display: \"4.8 ms\", tone: \"success\"), (label: \"Chrome\", value: 951, display: \"951 ms\", tone: \"danger\")))]\n  ]\n]",
+                "letter": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format: \"letter\", theme: \"editorial-light\", footer: \"Technical Brief\")[\n  = Brief Title\n  #callout(tone: \"info\", title: \"Decision\")[Executive summary.]\n  #table-clean(headers: (\"Option\", \"Cost\", \"Status\"), rows: ((\"A\", \"$10k\", \"Approved\"),), align: (left, right, right))\n]",
                 "poster-a1": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format: \"poster-a1\", theme: \"slate-light\")[\n  #card(accent: \"accent\")[#text(size: 44pt, weight: \"bold\")[Poster Title]]\n  #v(24pt)\n  #cols(gutter: 28pt, widths: (32fr, 34fr, 34fr))[#card(title: \"1. Abstract\")[Summary]][#figure-ref(\"assets/arch_pipeline.svg\", width: 100%, caption: \"Pipeline\")][#card(title: \"2. Results\")[Key findings]]\n]"
             }
         }),
@@ -1213,7 +1215,7 @@ pub fn topic_reference(topic: &str) -> Value {
             "import": "#import \"@sculta/doc:0.1.0\": *",
             "primitives": [
                 "doc-setup(format: \"deck-16x9\"|\"deck-4x3\"|\"letter\"|\"a4\"|\"poster-a1\", theme: \"slate-light\"|\"slate-dark\"|\"editorial-light\"|\"midnight-dark\", min_font: auto, body_font: auto, safe_margin: auto, font: auto, version: none, status: \"draft\"|\"final\", date: none, single_sheet: auto, footer: none)[body]",
-                "cover-slide(title:, subtitle:, kicker:, meta:, tag:, id:)",
+                "cover-slide(title:, subtitle:, kicker:, meta:, tag:, highlights: (), page-num: true, id:)",
                 "slide(title:, kicker:, subtitle:, footer: auto, page-num: true, id:)[body]",
                 "section-page(title:, subtitle:, kicker:, id:)",
                 "cols(gutter: 18pt, widths: auto, id:)[...]",
@@ -1247,10 +1249,10 @@ pub fn topic_reference(topic: &str) -> Value {
         "layouts" => json!({
             "topic": "layouts",
             "formats": {
-                "deck-16x9": "960x540pt (margin 36pt, body 13pt, floor 11pt)",
-                "deck-4x3": "800x600pt (margin 36pt, body 13pt, floor 11pt)",
-                "letter": "612x792pt (margin 48pt, body 10pt, floor 8.5pt)",
-                "a4": "595.28x841.89pt (margin 48pt, body 10pt, floor 8.5pt)",
+                "deck-16x9": "960x540pt (margin 36pt, body 13.5pt, title 27pt, floor 11pt)",
+                "deck-4x3": "800x600pt (margin 36pt, body 13.5pt, title 25pt, floor 11pt)",
+                "letter": "612x792pt (margin 48pt, body 10.5pt, floor 8.5pt, running footer)",
+                "a4": "595.28x841.89pt (margin 48pt, body 10.5pt, floor 8.5pt, running footer)",
                 "poster-a1": "1683.78x2383.94pt (margin 56pt, body 19pt, floor 14pt, single_sheet: true)"
             }
         }),

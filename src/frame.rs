@@ -104,6 +104,8 @@ pub struct TextLeaf {
     pub container_role: Option<String>,
     /// 1-based source line in the main document, when resolvable.
     pub line: Option<u32>,
+    /// True when emitted inside a repeating page header, footer, or background artifact.
+    pub is_marginal: bool,
 }
 
 /// Flattened vector shape leaf with page-space bounds, fill, and stroke metadata.
@@ -131,6 +133,8 @@ pub struct ShapeLeaf {
     pub container_id: Option<String>,
     /// Container ID if this shape draws that container's own outer frame fill/border.
     pub owns_container_id: Option<String>,
+    /// True when emitted inside a repeating page header, footer, or background artifact.
+    pub is_marginal: bool,
 }
 
 /// Flattened image leaf with intrinsic size and optional `#figure-ref` asset path.
@@ -156,6 +160,8 @@ pub struct ImageLeaf {
     pub container_id: Option<String>,
     /// 1-based source line in the main document, when resolvable.
     pub line: Option<u32>,
+    /// True when emitted inside a repeating page header, footer, or background artifact.
+    pub is_marginal: bool,
 }
 
 /// Extracted structural and visual geometry for one compiled page.
@@ -179,6 +185,8 @@ pub struct ExtractedPage {
     pub whitespace_ratio: f64,
     /// Fraction of safe-region area occupied by content (`0.0..=1.0`).
     pub content_area_ratio: f64,
+    /// Fraction of safe-region area occupied by non-marginal body content (`0.0..=1.0`).
+    pub body_content_area_ratio: f64,
     /// Minimum font size observed across non-empty text runs on this page.
     pub min_font_pt: Option<f64>,
     /// Semantic containers on this page.
@@ -329,6 +337,7 @@ pub fn extract_document(doc: &PagedDocument, main_source: Option<&Source>) -> Ex
             slide_id: walker.slide_id,
             whitespace_ratio: 1.0,
             content_area_ratio: 0.0,
+            body_content_area_ratio: 0.0,
             min_font_pt: None,
             containers: walker.containers,
             texts: walker.texts,
@@ -707,6 +716,7 @@ impl PageWalker<'_> {
             container_id: active.map(|c| c.id.clone()),
             container_role: active.map(|c| c.role.clone()),
             line,
+            is_marginal: !self.page_scope_state.marginal_artifacts.is_empty(),
         });
     }
 
@@ -769,6 +779,7 @@ impl PageWalker<'_> {
             is_line,
             container_id,
             owns_container_id,
+            is_marginal: !self.page_scope_state.marginal_artifacts.is_empty(),
         });
     }
 
@@ -807,6 +818,7 @@ impl PageWalker<'_> {
             asset_path,
             container_id,
             line,
+            is_marginal: !self.page_scope_state.marginal_artifacts.is_empty(),
         });
     }
 }
@@ -1025,6 +1037,7 @@ fn compute_page_metrics(page: &mut ExtractedPage, safe_margin_pt: f64) {
 
     let page_area = (page.width_pt * page.height_pt).max(1.0);
     let mut occ = [false; OCCUPANCY_GRID_DIM * OCCUPANCY_GRID_DIM];
+    let mut body_occ = [false; OCCUPANCY_GRID_DIM * OCCUPANCY_GRID_DIM];
 
     for text in &page.texts {
         let pad_y = 0.2 * text.font_size_pt;
@@ -1035,19 +1048,30 @@ fn compute_page_metrics(page: &mut ExtractedPage, safe_margin_pt: f64) {
             text.bbox.y1 + pad_y,
         );
         mark_grid(&mut occ, OCCUPANCY_GRID_DIM, safe_rect, padded);
+        if !text.is_marginal {
+            mark_grid(&mut body_occ, OCCUPANCY_GRID_DIM, safe_rect, padded);
+        }
     }
     for img in &page.images {
         mark_grid(&mut occ, OCCUPANCY_GRID_DIM, safe_rect, img.bbox);
+        if !img.is_marginal {
+            mark_grid(&mut body_occ, OCCUPANCY_GRID_DIM, safe_rect, img.bbox);
+        }
     }
     for shape in &page.shapes {
         if shape.owns_container_id.is_none() && shape.bbox.area() < 0.85 * page_area {
             mark_grid(&mut occ, OCCUPANCY_GRID_DIM, safe_rect, shape.bbox);
+            if !shape.is_marginal {
+                mark_grid(&mut body_occ, OCCUPANCY_GRID_DIM, safe_rect, shape.bbox);
+            }
         }
     }
 
     let filled = occ.iter().filter(|&&b| b).count();
+    let body_filled = body_occ.iter().filter(|&&b| b).count();
     let total = occ.len() as f64;
     page.content_area_ratio = (filled as f64 / total).clamp(0.0, 1.0);
+    page.body_content_area_ratio = (body_filled as f64 / total).clamp(0.0, 1.0);
     page.whitespace_ratio = (1.0 - page.content_area_ratio).clamp(0.0, 1.0);
 
     for container in &mut page.containers {

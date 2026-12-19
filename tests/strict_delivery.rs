@@ -827,3 +827,21 @@ fn inline_raw_consecutive_bullets_pass_both_lint_and_poppler_oracle() {
         );
     }
 }
+
+#[test]
+fn cli_eval_accepts_explicit_strict_flag() {
+    let scratch = Scratch::new();
+    let source = scratch.path("strict_flag.typ");
+    let doc = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Explicit Strict")[Clean slide.]
+]
+"##;
+    let (code, report) = cli_eval_report(&source, doc, &["--strict"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["ok"], true, "{report}");
+
+    let conflict = cli("eval", &source, &["--strict", "--no-strict"]);
+    assert_eq!(conflict.status.code(), Some(2));
+}

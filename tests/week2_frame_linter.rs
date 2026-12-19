@@ -688,3 +688,352 @@ fn cli_exits_3_on_strict_lint_failure_and_0_with_no_strict() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn metric_long_value_and_delta_in_narrow_cols_and_cover_highlights_pass_cleanly() {
+    let mut session = DocSession::new();
+    let doc = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "slate-light", footer: "Seed Pitch")[
+  #cover-slide(
+    kicker: "Series A",
+    title: "Deterministic Synthesis",
+    subtitle: "Closed-world tooling verified by external oracles.",
+    meta: "Sculta Team",
+    highlights: ("200x faster", "20/20 oracle", "595 MCP tok"),
+  )
+  #slide(title: "Unit Economics")[
+    #cols(gutter: 14pt)[
+      #metric("95.8%", label: "Live oracle pass rate", delta: "+33.3 pts vs Chrome", tone: "success", id: "m1")
+    ][
+      #metric("$420K", label: "Annual recurring revenue", delta: "94% net retention", tone: "accent", id: "m2")
+    ][
+      #metric("4.8 ms", label: "Warm MCP render p50", delta: "200x vs Chrome", tone: "teal", id: "m3")
+    ]
+  ]
+]
+"##;
+    let res = session.eval(EvalRequest {
+        code: String::from(doc),
+        ..EvalRequest::default()
+    });
+    assert_eq!(res.exit_code, ExitCode::Success, "{}", res.json);
+    assert_eq!(res.json["summary"]["errors"], 0, "{}", res.json);
+    assert_eq!(res.json["summary"]["warnings"], 0, "{}", res.json);
+
+    // Verify cover-slide highlights (single-string normalized) + letter running footer pass cleanly on dark theme too.
+    let dark_letter = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", theme: "slate-dark", footer: "RFC-001 Protocol")[
+  #cover-slide(
+    kicker: "RFC",
+    title: "Protocol Spec",
+    subtitle: "Deterministic CoW delivery.",
+    meta: "Core Team",
+    highlights: ("Single highlight"),
+  )
+  #pagebreak()
+  = Overview
+  Inline `eval` and `inspect` tokens stay clean without loose padding.
+  #pagebreak()
+  = Rollback Semantics
+  Strict exit codes `1` and `3` restore the prior CoW snapshot.
+]
+"##;
+    let res_letter = session.eval(EvalRequest {
+        code: String::from(dark_letter),
+        ..EvalRequest::default()
+    });
+    assert_eq!(
+        res_letter.exit_code,
+        ExitCode::Success,
+        "{}",
+        res_letter.json
+    );
+    assert_eq!(
+        res_letter.json["summary"]["errors"], 0,
+        "{}",
+        res_letter.json
+    );
+    assert_eq!(
+        res_letter.json["summary"]["warnings"], 0,
+        "{}",
+        res_letter.json
+    );
+}
+
+#[test]
+fn slide_spill_reports_pt_overshoot_and_lists_multiple_escaped_dollars() {
+    let mut session = DocSession::new();
+    let spill = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Overflowing Deck Slide")[
+    #card(height: 410pt)[Oversized body forcing spill onto page 2.]
+  ]
+]
+"##;
+    let res = session.eval(EvalRequest {
+        code: String::from(spill),
+        ..EvalRequest::default()
+    });
+    assert_eq!(res.exit_code, ExitCode::StrictLintFailure, "{}", res.json);
+    let err = res.json["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["code"] == "OVERFLOW" && e["message"].as_str().unwrap().contains("spills"))
+        .expect("expected slide spill OVERFLOW");
+    let hint = err["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("pt"),
+        "expected pt overshoot hint, got: {hint}"
+    );
+
+    let dollars = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Quoted Dollar Signs")[
+    #table-clean(
+      headers: ("Plan", "Monthly", "Annual"),
+      rows: (("Seed", "\$41k", "\$720,000"),),
+    )
+  ]
+]
+"##;
+    let d_res = session.eval(EvalRequest {
+        code: String::from(dollars),
+        ..EvalRequest::default()
+    });
+    assert_eq!(d_res.exit_code, ExitCode::Success, "{}", d_res.json);
+    let warn = d_res.json["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["code"] == "TYPOGRAPHY" && w["message"].as_str().unwrap().contains("backslash"))
+        .expect("expected literal backslash warning");
+    let msg = warn["message"].as_str().unwrap();
+    assert!(msg.contains("41k") && msg.contains("720,000"), "got: {msg}");
+}
+
+#[test]
+fn recipes_skeletons_all_compile_cleanly() {
+    let recipes = sculta_doc::session::topic_reference("recipes");
+    let skeletons = recipes["skeletons"].as_object().unwrap();
+    let mut session = DocSession::new();
+    for key in ["deck-16x9", "letter"] {
+        let code = skeletons[key].as_str().unwrap();
+        let res = session.eval(EvalRequest {
+            code: String::from(code),
+            ..EvalRequest::default()
+        });
+        assert_eq!(
+            res.exit_code,
+            ExitCode::Success,
+            "skeleton {key} failed: {}",
+            res.json
+        );
+        assert_eq!(
+            res.json["summary"]["errors"], 0,
+            "skeleton {key} errors: {}",
+            res.json
+        );
+        assert_eq!(
+            res.json["summary"]["warnings"], 0,
+            "skeleton {key} warnings: {}",
+            res.json
+        );
+    }
+}
+
+#[test]
+fn letter_a4_slides_cover_overflow_orphan_and_raw_edge_cases() {
+    let mut session = DocSession::new();
+
+    // Blocker 1a: one-page Letter #slide with footer.
+    let letter_slide = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", footer: "Brief")[
+  #slide(title: "Single Letter Slide")[Body text.]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: String::from(letter_slide),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::Success, "{}", r.json);
+    assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+    assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+
+    // Blocker 1b: two-page A4 #slide document without footer.
+    let a4_slides = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "a4")[
+  #slide(title: "A4 Slide One")[First page body.]
+  #slide(title: "A4 Slide Two")[Second page body.]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: String::from(a4_slides),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::Success, "{}", r.json);
+    assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+    assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+
+    // Blocker 1c: flowing Letter doc with footer filling full 670pt usable body height.
+    let letter_full_body = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", footer: "Brief")[
+  #block(width: 100%, height: 670pt)[#place(bottom + left)[Bottom line gpyq]]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: String::from(letter_full_body),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::Success, "{}", r.json);
+    assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+    assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+
+    // Multi-page Letter doc with min_font: 9pt keeps running footer inside safe margin.
+    let letter_9pt_multipage = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", min_font: 9pt)[
+  = Page One
+  #card(title: "Overview")[First page body content keeping clear of the running footer.]
+  #pagebreak()
+  = Page Two
+  #card(title: "Details")[Second page body content line one.]
+  #card(title: "Notes")[Second page body content line two.]
+  #card(title: "Summary")[Second page body content line three.]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: String::from(letter_9pt_multipage),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::Success, "{}", r.json);
+    assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+    assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+
+    // Blocker 2: Letter doc with footer + single trailing orphan line still warns.
+    let letter_orphan = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", footer: "RFC-001")[
+  = Section One
+  #card[Detailed first page content.]
+  #pagebreak()
+  Trailing orphan line.
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: String::from(letter_orphan),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::Success, "{}", r.json);
+    assert!(
+        r.json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "TYPOGRAPHY"
+                && w["target"] == "page_2"
+                && w["message"].as_str().unwrap_or("").contains("nearly empty")),
+        "expected nearly empty warning on page_2, got: {}",
+        r.json
+    );
+
+    // Blocker 3: deck-16x9 #cover-slide with oversized subtitle fails OVERFLOW (footer not hidden).
+    let cover_overflow = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", footer: "Deck")[
+  #cover-slide(
+    kicker: "Deck",
+    title: "Tall Cover",
+    subtitle: block(height: 220pt)[Oversized subtitle block],
+    highlights: ("A", "B"),
+    meta: "Team",
+  )
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: String::from(cover_overflow),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::StrictLintFailure, "{}", r.json);
+    assert!(
+        r.json["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "OVERFLOW"),
+        "expected OVERFLOW error on tall cover-slide, got: {}",
+        r.json
+    );
+
+    // Also-fix #1: Letter #slide spill overshoot excludes running footer.
+    let letter_spill = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", footer: "Report")[
+  #slide(title: "Spilling Letter Slide")[
+    #card(height: 560pt)[Main body]
+    #v(12pt)
+    #card(height: 80pt)[Spilled card]
+  ]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: String::from(letter_spill),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::StrictLintFailure, "{}", r.json);
+    let spill_err = r.json["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["code"] == "OVERFLOW" && e["message"].as_str().unwrap_or("").contains("spills"))
+        .expect("expected slide spill OVERFLOW");
+    let hint = spill_err["hint"].as_str().unwrap();
+    let pt_val: u32 = hint
+        .split('~')
+        .nth(1)
+        .and_then(|s| s.split("pt").next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("failed to parse ~Npt from hint: {hint}"));
+    assert!(
+        (10..=250).contains(&pt_val),
+        "expected overshoot 10..=250pt (excluding running footer), got {pt_val}pt in: {hint}"
+    );
+
+    // Also-fix #3: inline raw preserves HEAD 1.15em scale above deck/letter floors.
+    let deck_raw = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Inline Raw Deck")[
+    #text(size: 12pt)[Call `eval` cleanly.]
+  ]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: String::from(deck_raw),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::Success, "{}", r.json);
+    assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+    assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+
+    let letter_raw = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter")[
+  #text(size: 9.5pt)[Call `eval` cleanly.]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: String::from(letter_raw),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::Success, "{}", r.json);
+    assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+    assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+}

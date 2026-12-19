@@ -33,6 +33,9 @@ enum Commands {
     Eval {
         /// Source file path or `-` for stdin
         file: String,
+        /// Enforce strict rollback on lint failures (default behavior)
+        #[arg(long, conflicts_with = "no_strict")]
+        strict: bool,
         /// Disable strict rollback on lint failures
         #[arg(long)]
         no_strict: bool,
@@ -252,6 +255,7 @@ fn run() -> ExitCode {
     match cli.command {
         Commands::Eval {
             file,
+            strict,
             no_strict,
             no_lint,
             expected_pages,
@@ -263,6 +267,7 @@ fn run() -> ExitCode {
             size,
             json,
         } => {
+            let _ = strict;
             let input = match read_input(&file, root, lock) {
                 Ok(v) => v,
                 Err(err) => {

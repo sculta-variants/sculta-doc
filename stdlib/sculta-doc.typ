@@ -129,11 +129,11 @@
 
 #let _format_defaults(format) = {
   if format == "deck-16x9" or format == "deck-4x3" {
-    (floor: 11pt, body: 13pt, margin: 36pt, title: if format == "deck-16x9" { 26pt } else { 24pt }, cover: if format == "deck-16x9" { 38pt } else { 34pt }, metric: 28pt)
+    (floor: 11pt, body: 13.5pt, margin: 36pt, title: if format == "deck-16x9" { 27pt } else { 25pt }, cover: if format == "deck-16x9" { 42pt } else { 36pt }, metric: 30pt)
   } else if format == "poster-a1" {
     (floor: 14pt, body: 19pt, margin: 56pt, title: 46pt, cover: 52pt, metric: 42pt)
   } else {
-    (floor: 8.5pt, body: 10pt, margin: 48pt, title: 20pt, cover: 26pt, metric: 24pt)
+    (floor: 8.5pt, body: 10.5pt, margin: 48pt, title: 20pt, cover: 26pt, metric: 24pt)
   }
 }
 
@@ -245,10 +245,42 @@
     danger_soft: t.danger_soft,
   ))
 
+  let is_paged_brief = format == "letter" or format == "a4"
+  let footer_reserve = if resolved_min_font <= 9.5pt { 26pt } else { resolved_min_font * 1.5 + 14pt }
   set page(
     width: dims.width,
     height: dims.height,
-    margin: resolved_margin,
+    margin: if is_paged_brief {
+      (top: resolved_margin, bottom: resolved_margin + footer_reserve, left: resolved_margin, right: resolved_margin)
+    } else {
+      resolved_margin
+    },
+    footer-descent: if is_paged_brief { 8pt } else { 30% },
+    footer: if is_paged_brief {
+      context {
+        let cur = here().page()
+        let on_slide_page = query(metadata).any(m =>
+          type(m.value) == dictionary
+            and m.value.at("sculta_slide", default: false)
+            and m.location().page() == cur
+        )
+        let total = counter(page).final().first()
+        if not on_slide_page and (total > 1 or footer_str != "") {
+          std.stack(
+            dir: ttb,
+            spacing: 3pt,
+            line(length: 100%, stroke: 0.5pt + t.divider),
+            std.grid(
+              columns: (1fr, auto),
+              text(size: resolved_min_font, fill: t.muted, footer_str),
+              text(size: resolved_min_font, weight: "bold", fill: t.muted, "Page " + counter(page).display("1 / 1", both: true)),
+            ),
+          )
+        }
+      }
+    } else {
+      none
+    },
     fill: t.bg,
   )
   set text(
@@ -262,7 +294,7 @@
     it
   }
   show heading.where(level: 2): it => {
-    set block(above: 1.1em, below: 0.55em)
+    set block(above: 1.15em, below: 0.68em)
     set text(size: calc.max(resolved_body_font * 1.28, 12.5pt), weight: "bold", fill: t.ink)
     it
   }
@@ -273,11 +305,11 @@
   }
   show raw.where(block: false): it => box(
     fill: t.surface_alt,
-    inset: (x: 2.5pt, y: 0pt),
-    outset: (y: 1pt),
+    inset: (x: 1.5pt, y: 0pt),
+    outset: (y: 0.4pt),
     radius: 2pt,
-    // Typst applies an internal 0.8em scale to raw text, so 1.15em yields ~0.92x body size
-    // (staying >= format legibility floors without inflating vertical line collision).
+    // Typst applies an internal 0.8em scale to raw text, so 1.15em yields 0.92x surrounding size
+    // (preserving 12pt deck -> 11.04pt and 9.5pt letter -> 8.74pt above lint floors).
     text(font: ("JetBrains Mono", "DejaVu Sans Mono"), size: 1.15em, fill: t.ink, it),
   )
   show raw.where(block: true): it => block(
@@ -346,32 +378,12 @@
   }
 }
 
-#let cover-slide(title: "", subtitle: none, kicker: none, meta: none, tag: none, id: none) = {
+#let cover-slide(title: "", subtitle: none, kicker: none, meta: none, tag: none, highlights: (), page-num: true, id: none) = {
   pagebreak(weak: true)
   _slide-scope("section-page", id, context {
     let cfg = _sculta_state.get()
     let defaults = _format_defaults(cfg.format)
     let floor_sz = calc.max(cfg.min_font, defaults.floor)
-    v(1fr)
-    block(width: 72pt, height: 4pt, radius: 2pt, fill: cfg.accent)
-    v(16pt)
-    if tag != none {
-      badge(tag, tone: "accent")
-      v(12pt)
-    } else if kicker != none {
-      text(size: floor_sz, weight: "bold", fill: cfg.accent, tracking: 0.1em, upper(kicker))
-      v(10pt)
-    }
-    text(size: defaults.cover, weight: "bold", fill: cfg.ink, title)
-    if subtitle != none {
-      v(12pt)
-      block(width: 82%)[
-        #text(size: calc.max(defaults.body + 2pt, floor_sz), fill: cfg.muted, subtitle)
-      ]
-    }
-    v(1fr)
-    line(length: 100%, stroke: 0.75pt + cfg.divider)
-    v(10pt)
     let left_meta = if meta != none {
       meta
     } else if cfg.footer != "" {
@@ -379,18 +391,83 @@
     } else {
       ""
     }
-    let right_meta = if cfg.version != "" {
+    let version_date = if cfg.version != "" {
       if cfg.date != "" { "v" + cfg.version + "  ·  " + cfg.date } else { "v" + cfg.version }
     } else if cfg.date != "" {
       cfg.date
     } else {
       ""
     }
-    std.grid(
-      columns: (1fr, auto),
-      text(size: floor_sz, fill: cfg.muted, left_meta),
-      text(size: floor_sz, weight: "bold", fill: cfg.muted, right_meta),
-    )
+    let num_label = if page-num { counter(page).display("1 / 1", both: true) } else { "" }
+    let right_meta = if version_date != "" and num_label != "" {
+      version_date + "  ·  " + num_label
+    } else if version_date != "" {
+      version_date
+    } else {
+      num_label
+    }
+    let highlight_items = if highlights == none {
+      ()
+    } else if type(highlights) == array {
+      highlights
+    } else {
+      (highlights,)
+    }
+    v(1fr)
+    block(
+      width: 100%,
+      fill: cfg.surface,
+      stroke: (left: 5pt + cfg.accent, rest: 0.75pt + cfg.border),
+      radius: 8pt,
+      inset: (x: 34pt, y: 30pt),
+    )[
+      #block(width: 72pt, height: 4pt, radius: 2pt, fill: cfg.accent)
+      #v(14pt)
+      #if tag != none {
+        badge(tag, tone: "accent")
+        v(12pt)
+      } else if kicker != none {
+        badge(upper(kicker), tone: "accent")
+        v(10pt)
+      }
+      #text(size: defaults.cover, weight: "bold", fill: cfg.ink, title)
+      #if subtitle != none {
+        v(12pt)
+        block(width: 88%)[
+          #text(size: calc.max(defaults.body + 2pt, floor_sz), fill: cfg.muted, subtitle)
+        ]
+      }
+      #if highlight_items.len() > 0 {
+        v(18pt)
+        line(length: 100%, stroke: 0.5pt + cfg.divider)
+        v(12pt)
+        std.grid(
+          columns: highlight_items.map(_ => 1fr),
+          column-gutter: 12pt,
+          ..highlight_items.map(item => block(
+            width: 100%,
+            fill: cfg.accent_soft,
+            stroke: 0.5pt + cfg.border,
+            radius: 4pt,
+            inset: (x: 10pt, y: 7pt),
+            text(size: floor_sz, weight: "bold", fill: cfg.ink, item),
+          )),
+        )
+      }
+    ]
+    v(1.2fr)
+    if left_meta != "" or right_meta != "" {
+      v(12pt)
+      block(width: 100%, breakable: false)[
+        #line(length: 100%, stroke: 0.75pt + cfg.divider)
+        #v(6pt)
+        #std.grid(
+          columns: (1fr, auto),
+          text(size: floor_sz, fill: cfg.muted, left_meta),
+          text(size: floor_sz, weight: "bold", fill: cfg.muted, right_meta),
+        )
+      ]
+    }
   })
 }
 
@@ -549,15 +626,14 @@
       stroke: (top: 3pt + pair.fg, rest: 0.75pt + cfg.border),
     )[
       #_container_tag(id, "metric")
-      #std.grid(
-        columns: (1fr, auto),
-        align: horizon,
-        text(size: defaults.metric, weight: "bold", fill: pair.fg, value),
-        if delta != none { badge(delta, tone: tone) },
-      )
+      #text(size: defaults.metric, weight: "bold", fill: pair.fg, value)
       #if label != "" {
         v(4pt)
         text(size: label_sz, fill: cfg.muted, label)
+      }
+      #if delta != none {
+        v(6pt)
+        badge(delta, tone: tone)
       }
     ]
   }
@@ -760,7 +836,7 @@
     } else {
       image(path, width: width, height: height, fit: fit)
     }
-    block(width: 100%, inset: (y: 4pt))[
+    block(width: 100%, inset: (top: 4pt, bottom: 8pt))[
       #_container_tag(id, "figure-ref", asset-path: path)
       #figure(
         inner,

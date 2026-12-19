@@ -176,6 +176,7 @@ fn check_single_sheet_ownership(extracted: &ExtractedDocument, diagnostics: &mut
 }
 
 fn check_slide_page_ownership(extracted: &ExtractedDocument, diagnostics: &mut Vec<Diagnostic>) {
+    let margin = extracted.config.safe_margin_pt;
     for (index, scope) in extracted.slide_scopes.iter().enumerate() {
         if scope.last_page <= scope.first_page {
             continue;
@@ -184,6 +185,36 @@ fn check_slide_page_ownership(extracted: &ExtractedDocument, diagnostics: &mut V
         let occurrence = index + 1;
         let first_spill = scope.first_page + 1;
         let page_count = scope.last_page - scope.first_page + 1;
+        let mut overshoot_pt = 0.0_f64;
+        for spill_num in first_spill..=scope.last_page {
+            if let Some(p) = extracted.pages.iter().find(|p| p.page == spill_num) {
+                let is_last = spill_num == scope.last_page;
+                let usable_h = (p.height_pt - 2.0 * margin).max(0.0);
+                if is_last {
+                    let max_y1 = p
+                        .texts
+                        .iter()
+                        .filter(|t| !t.is_marginal)
+                        .map(|t| t.bbox.y1)
+                        .chain(
+                            p.shapes
+                                .iter()
+                                .filter(|s| !s.is_marginal)
+                                .map(|s| s.bbox.y1),
+                        )
+                        .chain(
+                            p.images
+                                .iter()
+                                .filter(|i| !i.is_marginal)
+                                .map(|i| i.bbox.y1),
+                        )
+                        .fold(margin, f64::max);
+                    overshoot_pt += (max_y1 - margin).max(0.0);
+                } else {
+                    overshoot_pt += usable_h;
+                }
+            }
+        }
         let target = scope
             .id
             .clone()
@@ -191,6 +222,15 @@ fn check_slide_page_ownership(extracted: &ExtractedDocument, diagnostics: &mut V
         let description = match &scope.id {
             Some(id) => format!("{} {id:?} (occurrence {occurrence})", scope.role),
             None => target.clone(),
+        };
+        let hint = if scope.role != "section-page" && overshoot_pt > 0.5 {
+            format!(
+                "Slide overflows by ~{overshoot_pt:.0}pt onto page {first_spill}. \
+                 Trim ~{overshoot_pt:.0}pt of vertical content (tighten bullets, cards, or figure height) \
+                 or split it into separate explicit slides."
+            )
+        } else {
+            String::from("Fit the content on one page or split it into separate explicit slides.")
         };
         diagnostics.push(Diagnostic {
             code: DiagnosticCode::Overflow,
@@ -208,9 +248,7 @@ fn check_slide_page_ownership(extracted: &ExtractedDocument, diagnostics: &mut V
             ),
             measured: Some(f64::from(page_count)),
             limit: Some(1.0),
-            hint: Some(String::from(
-                "Fit the content on one page or split it into separate explicit slides.",
-            )),
+            hint: Some(hint),
         });
     }
 }
@@ -983,33 +1021,51 @@ fn check_typography_page(
     }
 
     // Warn on double-escaped literal `\$` before digits (common Typst authoring bug).
+    // Aggregate up to 6 unique snippets per page so agents can fix every instance in one edit.
+    let mut escaped_hits: Vec<String> = Vec::new();
+    let mut first_escaped: Option<&TextLeaf> = None;
     for text in &page.texts {
         if has_literal_escaped_dollar(&text.text) {
-            let target = text
-                .container_id
-                .clone()
-                .unwrap_or_else(|| format!("page_{}", page.page));
-            diagnostics.push(Diagnostic {
-                code: DiagnosticCode::Typography,
-                severity: Severity::Warning,
-                target: Some(target),
-                location: Some(Location {
-                    page: Some(page.page),
-                    line: text.line,
-                    bbox: Some([text.bbox.x0, text.bbox.y0, text.bbox.x1, text.bbox.y1]),
-                }),
-                message: format!(
-                    "Literal backslash-escaped dollar sign found in `{}`.",
-                    snippet(&text.text)
-                ),
-                measured: None,
-                limit: None,
-                hint: Some(String::from(
-                    "In markup ([...]), write single `\\$2.4M`; in quoted strings (\"...\"), write plain \"$2.4M\" with no backslash.",
-                )),
-            });
-            break;
+            if first_escaped.is_none() {
+                first_escaped = Some(text);
+            }
+            let s = snippet(&text.text);
+            if !escaped_hits.contains(&s) && escaped_hits.len() < 6 {
+                escaped_hits.push(s);
+            }
         }
+    }
+    if let Some(first) = first_escaped {
+        let target = first
+            .container_id
+            .clone()
+            .unwrap_or_else(|| format!("page_{}", page.page));
+        let joined = escaped_hits
+            .iter()
+            .map(|s| format!("`{s}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let plural = if escaped_hits.len() > 1 {
+            "signs"
+        } else {
+            "sign"
+        };
+        diagnostics.push(Diagnostic {
+            code: DiagnosticCode::Typography,
+            severity: Severity::Warning,
+            target: Some(target),
+            location: Some(Location {
+                page: Some(page.page),
+                line: first.line,
+                bbox: Some([first.bbox.x0, first.bbox.y0, first.bbox.x1, first.bbox.y1]),
+            }),
+            message: format!("Literal backslash-escaped dollar {plural} found in {joined}."),
+            measured: Some(escaped_hits.len() as f64),
+            limit: Some(0.0),
+            hint: Some(String::from(
+                "In markup ([...]), write single `\\$2.4M`; in quoted strings (\"...\"), write plain \"$2.4M\" with no backslash.",
+            )),
+        });
     }
 
     if page.whitespace_ratio < MIN_WHITESPACE_RATIO && page.texts.len() >= 4 {
@@ -1046,7 +1102,8 @@ fn check_orphan_trailing_page(extracted: &ExtractedDocument, diagnostics: &mut V
     if last.slide_role.as_deref() == Some("section-page") {
         return;
     }
-    if last.content_area_ratio < 0.05 && last.texts.len() < 3 {
+    let body_text_count = last.texts.iter().filter(|t| !t.is_marginal).count();
+    if last.body_content_area_ratio < 0.05 && body_text_count < 3 {
         diagnostics.push(Diagnostic {
             code: DiagnosticCode::Typography,
             severity: Severity::Warning,
@@ -1059,9 +1116,9 @@ fn check_orphan_trailing_page(extracted: &ExtractedDocument, diagnostics: &mut V
             message: format!(
                 "Trailing page {} is nearly empty ({:.1}% occupied area).",
                 last.page,
-                last.content_area_ratio * 100.0
+                last.body_content_area_ratio * 100.0
             ),
-            measured: Some((last.content_area_ratio * 1000.0).round() / 1000.0),
+            measured: Some((last.body_content_area_ratio * 1000.0).round() / 1000.0),
             limit: Some(0.05),
             hint: Some(String::from(
                 "Pull spilled trailing items back onto the prior page or expand into a full slide.",
