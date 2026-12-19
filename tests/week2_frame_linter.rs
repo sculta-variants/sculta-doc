@@ -3308,3 +3308,460 @@ fn stage153_refine_pass3_audit_regressions() {
         tc.bbox.y1
     );
 }
+
+#[test]
+fn stage154_raw_contrast_floor_and_visual_polish() {
+    let dir = std::env::temp_dir().join("sculta_doc_stage154_polish");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create stage154 temp dir");
+    let mut session = DocSession::new();
+    let themes = [
+        "slate-light",
+        "slate-dark",
+        "editorial-light",
+        "midnight-dark",
+    ];
+
+    // 1. Fenced code with // comments, false, numbers passes AA across all 4 themes (bare + hero).
+    for theme in themes {
+        let code_doc = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", theme: "{theme}")[
+  ```json
+  // comment line stays readable
+  {{"ok": false, "strict_failed": true, "count": 42}}
+  ```
+  #v(8pt)
+  #card(variant: "hero", title: "Hero Fenced Code")[
+    ```typst
+    // hero comment line
+    #let enabled = false
+    ```
+  ]
+]
+"##
+        );
+        let r = session.eval(EvalRequest {
+            code: code_doc,
+            ..EvalRequest::default()
+        });
+        assert_eq!(
+            r.exit_code,
+            ExitCode::Success,
+            "fenced raw {theme}: {}",
+            r.json
+        );
+        assert_eq!(r.json["summary"]["errors"], 0, "{theme}: {}", r.json);
+        assert_eq!(r.json["summary"]["warnings"], 0, "{theme}: {}", r.json);
+    }
+
+    // 2. Inline #raw floor clamp across deck-16x9 (11pt), letter (9pt), poster-a1 (14pt),
+    // plus wrapped inline #raw inside hero card/callout across all 4 themes.
+    for (fmt, body_sz, floor_pt) in [
+        ("deck-16x9", "11pt", 11.0_f64),
+        ("letter", "9pt", 8.5_f64),
+        ("poster-a1", "14pt", 14.0_f64),
+    ] {
+        let doc = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "{fmt}", theme: "slate-light", body_font: {body_sz})[
+  Inline `ok` and `ALIGNMENT` stay above floor.
+]
+"##
+        );
+        let r = session.eval(EvalRequest {
+            code: doc,
+            ..EvalRequest::default()
+        });
+        assert_eq!(
+            r.exit_code,
+            ExitCode::Success,
+            "raw floor {fmt}: {}",
+            r.json
+        );
+        assert_eq!(r.json["summary"]["errors"], 0, "{fmt}: {}", r.json);
+        assert_eq!(r.json["summary"]["warnings"], 0, "{fmt}: {}", r.json);
+        let min_pt = r.json["metrics"]["min_font_pt"].as_f64().unwrap();
+        assert!(
+            min_pt + 0.05 >= floor_pt,
+            "{fmt}: expected min_font_pt >= {floor_pt}, got {min_pt}"
+        );
+    }
+    for theme in themes {
+        let hero_raw = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "{theme}")[
+  #slide(title: "Hero Raw")[
+    #card(variant: "hero", title: "Hero Card")[
+      Call #raw("eval"), #raw("inspect"), #raw("tx"), and #raw("export") with #raw(".sculta-meta.json") sidecars cleanly wrapped across lines in narrow containers.
+    ]
+    #v(10pt)
+    #callout(variant: "hero", title: "Hero Callout")[
+      Strict mode rolls back #raw("strict: true") when exit code is #raw("3") or #raw("1").
+    ]
+  ]
+]
+"##
+        );
+        let r = session.eval(EvalRequest {
+            code: hero_raw,
+            ..EvalRequest::default()
+        });
+        assert_eq!(
+            r.exit_code,
+            ExitCode::Success,
+            "hero raw {theme}: {}",
+            r.json
+        );
+        assert_eq!(r.json["summary"]["errors"], 0, "{theme}: {}", r.json);
+        assert_eq!(r.json["summary"]["warnings"], 0, "{theme}: {}", r.json);
+    }
+
+    // 3. #table-clean(highlight-col: 1) across all 4 themes (minimal & boxed, with & without headers).
+    for theme in themes {
+        for variant in ["minimal", "boxed"] {
+            for with_hdr in [true, false] {
+                let hdr = if with_hdr {
+                    r#"headers: ("Metric", "Sculta", "Chrome"),"#
+                } else {
+                    "columns: 3,"
+                };
+                let doc = format!(
+                    r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", theme: "{theme}")[
+  #table-clean({hdr} rows: (("p50", "4.8 ms", "926 ms"), ("Pass", "20/20", "20/20")), variant: "{variant}", highlight-col: 1)
+]
+"##
+                );
+                let r = session.eval(EvalRequest {
+                    code: doc,
+                    ..EvalRequest::default()
+                });
+                assert_eq!(
+                    r.exit_code,
+                    ExitCode::Success,
+                    "table {theme} {variant} hdr={with_hdr}: {}",
+                    r.json
+                );
+                assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+                assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+            }
+        }
+    }
+
+    // 4. Unified #bar-chart grid aligns tracks identically regardless of display width.
+    let bar_doc = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "slate-light")[
+  #slide(title: "Aligned Bars")[
+    #bar-chart(
+      title: "Allocation",
+      items: (
+        (label: "Engineering", value: 55, display: "55% · $1.93M", tone: "accent"),
+        (label: "GTM", value: 25, display: "25%", tone: "success"),
+        (label: "Ops", value: 20, display: "20% · Ops", tone: "neutral"),
+      ),
+    )
+  ]
+]
+"##;
+    let comp = sculta_doc::world::compile_source(bar_doc, None).expect("compile aligned bar");
+    let ext = sculta_doc::frame::extract_document(&comp.document, Some(&comp.main_source));
+    let mut widths: Vec<f64> = ext.pages[0]
+        .shapes
+        .iter()
+        .filter(|s| {
+            (s.bbox.height() - 15.0).abs() < 0.5 && s.bbox.width() > 20.0 && s.fill_rgba.is_some()
+        })
+        .map(|s| s.bbox.width())
+        .collect();
+    widths.sort_by(|a, b| b.total_cmp(a));
+    assert!(widths.len() >= 6, "expected 3 tracks + 3 bars: {widths:?}");
+    let track_w = widths[0];
+    assert!(
+        (widths[1] - track_w).abs() < 0.2 && (widths[2] - track_w).abs() < 0.2,
+        "expected all 3 background tracks identical width: {widths:?}"
+    );
+    for (got, exp) in widths[3..6].iter().zip([0.55_f64, 0.25, 0.20]) {
+        assert!(
+            (got / track_w - exp).abs() < 0.03,
+            "expected bar ratio {exp:.2}, got {:.3} (track={track_w:.1}, bar={got:.1})",
+            got / track_w
+        );
+    }
+
+    // 5. #figure-ref caption size stays at floor on decks (11pt) and tracks body_font on briefs/posters.
+    let svg_path = dir.join("cap_probe.svg");
+    std::fs::write(
+        &svg_path,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="120" viewBox="0 0 400 120">
+  <rect width="400" height="120" fill="#ffffff"/>
+  <text x="20" y="65" font-size="16" fill="#0f172a">ReadableSVG</text>
+</svg>"##,
+    )
+    .unwrap();
+    for (fmt, body_arg, exp_cap_pt) in [
+        ("deck-16x9", "", 11.0_f64),
+        ("letter", "", 9.0_f64),
+        ("letter", ", body_font: 9pt", 8.5_f64),
+        ("poster-a1", "", 17.5_f64),
+    ] {
+        let doc = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "{fmt}", theme: "slate-light"{body_arg})[
+  #figure-ref("cap_probe.svg", width: 320pt, caption: "CAP_TOKEN caption check")
+]
+"##
+        );
+        let r = session.eval(EvalRequest {
+            code: doc.clone(),
+            root_dir: Some(dir.clone()),
+            ..EvalRequest::default()
+        });
+        assert_eq!(
+            r.exit_code,
+            ExitCode::Success,
+            "cap {fmt}{body_arg}: {}",
+            r.json
+        );
+        assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+        assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+        let comp = sculta_doc::world::compile_source(&doc, Some(&dir)).expect("compile cap");
+        let ext = sculta_doc::frame::extract_document(&comp.document, Some(&comp.main_source));
+        let cap_leaf = ext.pages[0]
+            .texts
+            .iter()
+            .find(|t| t.text.contains("CAP_TOKEN"))
+            .expect("missing CAP_TOKEN");
+        assert!(
+            (cap_leaf.font_size_pt - exp_cap_pt).abs() < 0.2,
+            "{fmt}{body_arg}: expected caption {exp_cap_pt}pt, got {:.2}pt",
+            cap_leaf.font_size_pt
+        );
+    }
+
+    // 5b. Packed 2-slide deck keeps exact 2-page count (regression for Challenger B1).
+    let packed_deck = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "slate-light", body_font: 12pt)[
+  #slide(title: "Packed Slide")[
+    #cols(widths: (48fr, 52fr))[
+      #stack(gap: 8pt)[
+        #figure-ref("cap_probe.svg", width: 100%, height: 195pt, caption: "Figure 1 — Two-line caption check for packed slide budget.")
+        #callout(tone: "info", title: "Sidecar Verification")[Schema 1.0 · 960×540 px · SHA verified]
+      ]
+    ][
+      #card(title: "Right")[Body.]
+    ]
+  ]
+  #slide(title: "Second Slide")[Follow-up content.]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: packed_deck.to_owned(),
+        root_dir: Some(dir.clone()),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::Success, "packed deck: {}", r.json);
+    assert_eq!(r.json["metrics"]["pages"], 2, "{}", r.json);
+    assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+    assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+
+    // 5c. Narrow #bar-chart wraps long display strings instead of collapsing every row's bar track.
+    let narrow_bar = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "slate-light")[
+  #slide(title: "Narrow Wrapped Bars")[
+    #cols(widths: (40fr, 60fr))[
+      #bar-chart(
+        title: "Spend",
+        items: (
+          (label: "Compute", value: 80, display: "80% of total infrastructure spend across Q1 through Q4", tone: "accent"),
+          (label: "Storage", value: 15, display: "15%", tone: "success"),
+          (label: "Other", value: 5, display: "5%", tone: "neutral"),
+        ),
+      )
+    ][
+      #card(title: "Notes")[Long display wraps cleanly.]
+    ]
+  ]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: narrow_bar.to_owned(),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::Success, "narrow bar: {}", r.json);
+    assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+    assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+    let comp = sculta_doc::world::compile_source(narrow_bar, None).expect("compile narrow bar");
+    let ext = sculta_doc::frame::extract_document(&comp.document, Some(&comp.main_source));
+    let mut narrow_tracks: Vec<f64> = ext.pages[0]
+        .shapes
+        .iter()
+        .filter(|s| {
+            (s.bbox.height() - 15.0).abs() < 0.5 && s.bbox.width() > 20.0 && s.fill_rgba.is_some()
+        })
+        .map(|s| s.bbox.width())
+        .collect();
+    narrow_tracks.sort_by(|a, b| b.total_cmp(a));
+    assert!(
+        narrow_tracks.len() >= 3,
+        "expected 3 tracks in narrow bar chart: {narrow_tracks:?}"
+    );
+    let narrow_w = narrow_tracks[0];
+    assert!(
+        narrow_w >= 80.0
+            && (narrow_tracks[1] - narrow_w).abs() < 0.2
+            && (narrow_tracks[2] - narrow_w).abs() < 0.2,
+        "expected aligned tracks >= 80pt, got {narrow_tracks:?}"
+    );
+
+    // 5c-nbsp. Non-breaking spaces (U+00A0 / U+202F) stay unbroken and never overprint bar tracks.
+    for (v1, v2, v3) in [(30, 20, 10), (90, 40, 12)] {
+        let nbsp_doc = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "slate-light")[
+  #slide(title: "Regional latency")[
+    #grid(columns: 4, equal-height: false)[
+      #bar-chart(title: "Latency", max-val: 100, items: (
+        (label: "Alpha", value: {v1}, display: "1\u{{00a0}}234\u{{00a0}}567\u{{00a0}}ms"),
+        (label: "Beta", value: {v2}, display: "987\u{{202f}}654\u{{202f}}ms"),
+        (label: "Gamma", value: {v3}, display: "12\u{{00a0}}345\u{{00a0}}ms"),
+      ))
+    ][#card(title: "B")[Body.]][#card(title: "C")[Body.]][#card(title: "D")[Body.]]
+  ]
+]
+"##
+        );
+        let r = session.eval(EvalRequest {
+            code: nbsp_doc.clone(),
+            ..EvalRequest::default()
+        });
+        assert_eq!(
+            r.exit_code,
+            ExitCode::Success,
+            "nbsp bar ({v1},{v2},{v3}): {}",
+            r.json
+        );
+        assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+        assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+        if v1 == 30 {
+            let comp = sculta_doc::world::compile_source(&nbsp_doc, None).expect("compile nbsp");
+            let ext = sculta_doc::frame::extract_document(&comp.document, Some(&comp.main_source));
+            let max_track_x1 = ext.pages[0]
+                .shapes
+                .iter()
+                .filter(|s| {
+                    (s.bbox.height() - 15.0).abs() < 0.5
+                        && s.bbox.width() > 20.0
+                        && s.fill_rgba.is_some()
+                })
+                .map(|s| s.bbox.x1)
+                .fold(0.0_f64, f64::max);
+            let val_leaf = ext.pages[0]
+                .texts
+                .iter()
+                .find(|t| t.text.contains("234"))
+                .expect("missing NBSP value leaf");
+            assert!(
+                val_leaf.bbox.x0 >= max_track_x1 - 0.5,
+                "NBSP value overprints track: val.x0={:.2}, max_track_x1={max_track_x1:.2}",
+                val_leaf.bbox.x0
+            );
+        }
+    }
+
+    // 5d. Split #cols slide spill triggers OVERFLOW (regression for Challenger N1);
+    // raw #cols after a fitting slide stays clean.
+    let cols_spill = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "slate-light")[
+  #slide(title: "Silent slide spill repro")[
+    #cols(widths: (48fr, 52fr))[
+      #stack(gap: 8pt)[
+        #block(width: 100%, height: 300pt, fill: rgb("#e2e8f0"), radius: 4pt)
+        #callout(tone: "info", title: "Title")[Callout body line that ends up orphaned on an extra physical page.]
+      ]
+    ][
+      #card(title: "Right")[Right body.]
+    ]
+  ]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: cols_spill.to_owned(),
+        ..EvalRequest::default()
+    });
+    assert_eq!(
+        r.exit_code,
+        ExitCode::StrictLintFailure,
+        "expected cols spill OVERFLOW: {}",
+        r.json
+    );
+    assert!(
+        r.json["errors"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| {
+                e["code"] == "OVERFLOW" && e["target"] == "slide #1" && e["location"]["page"] == 2
+            })),
+        "expected OVERFLOW targeting slide #1 on page 2, got: {}",
+        r.json
+    );
+
+    let raw_cols_after = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "slate-light")[
+  #slide(id: "s1")[#block(height: 330pt)[Fits.]]
+  #cols(widths: (50fr, 50fr))[#card(title: "Left")[#block(height: 240pt)[Raw page 2 left.]]][#card(title: "Right")[#block(height: 240pt)[Raw page 2 right.]]]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: raw_cols_after.to_owned(),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::Success, "raw cols after: {}", r.json);
+    assert_eq!(r.json["metrics"]["pages"], 2, "{}", r.json);
+    assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+    assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+
+    // 6. Horizontal container OVERFLOW emits horizontal repair guidance.
+    let horiz = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "slate-light")[
+  #slide(title: "Horizontal Overflow")[
+    #box(width: 90pt)[#card(title: "N", id: "narrow")[SUPERLONGUNBROKENTOKEN]]
+  ]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: horiz.to_owned(),
+        ..EvalRequest::default()
+    });
+    assert_eq!(
+        r.exit_code,
+        ExitCode::StrictLintFailure,
+        "expected horiz OVERFLOW: {}",
+        r.json
+    );
+    let hint = r.json["errors"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|e| e["code"] == "OVERFLOW" && e["target"] == "narrow")
+        })
+        .and_then(|e| e["hint"].as_str())
+        .unwrap_or("");
+    assert!(
+        hint.contains("overflows horizontally") && hint.contains("widen column"),
+        "expected horizontal overflow hint, got: {hint:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

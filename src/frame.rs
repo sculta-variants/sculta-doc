@@ -6,7 +6,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use sculta_core::lint::Rect2D;
 use typst::foundations::{Dict, StyleChain, Value};
 use typst::introspection::{Location as TypstLocation, MetadataElem, Tag};
-use typst::layout::{Frame, FrameItem, FrameKind, GroupItem, Point, Transform};
+use typst::layout::{Frame, FrameItem, FrameKind, GridCell, GroupItem, Point, Transform};
+use typst::model::TableCell;
 use typst::pdf::{ArtifactElem, ArtifactKind};
 use typst::syntax::{Source, Span};
 use typst::visualize::{
@@ -348,6 +349,14 @@ pub fn extract_document(doc: &PagedDocument, main_source: Option<&Source>) -> Ex
         }
     }
 
+    // Pre-scan all pages for GridCell/TableCell tag locations so split cell fragments
+    // (which carry `group.parent = Some(...)` in Typst 0.15) are not misclassified as
+    // out-of-flow deferred insertions (footnotes or floating `place` elements).
+    let mut grid_cell_parents = HashSet::new();
+    for page in doc.pages() {
+        scan_grid_cell_parents(&page.frame, &mut grid_cell_parents);
+    }
+
     for (idx, page) in doc.pages().iter().enumerate() {
         let page_num = u32::try_from(idx + 1).unwrap_or(u32::MAX);
         let width_pt = page.frame.width().to_pt();
@@ -369,6 +378,7 @@ pub fn extract_document(doc: &PagedDocument, main_source: Option<&Source>) -> Ex
             slide_role: None,
             slide_id: None,
             slide_boundaries: &mut slide_boundaries,
+            grid_cell_parents: &grid_cell_parents,
             page_scope_state: PageScopeState::default(),
             z_counter: 0,
             role_seq: 0,
@@ -436,6 +446,23 @@ fn scan_doc_config(frame: &Frame, config: &mut DocConfigMeta, found: &mut bool) 
     }
 }
 
+fn scan_grid_cell_parents(frame: &Frame, parents: &mut HashSet<TypstLocation>) {
+    for (_, item) in frame.items() {
+        match item {
+            FrameItem::Tag(Tag::Start(content, _)) => {
+                if (content.to_packed::<GridCell>().is_some()
+                    || content.to_packed::<TableCell>().is_some())
+                    && let Some(loc) = content.location()
+                {
+                    parents.insert(loc);
+                }
+            }
+            FrameItem::Group(group) => scan_grid_cell_parents(&group.frame, parents),
+            _ => {}
+        }
+    }
+}
+
 struct ActiveContainer {
     id: String,
     role: String,
@@ -478,6 +505,7 @@ struct PageWalker<'a> {
     slide_role: Option<String>,
     slide_id: Option<String>,
     slide_boundaries: &'a mut SlideBoundaries,
+    grid_cell_parents: &'a HashSet<TypstLocation>,
     page_scope_state: PageScopeState,
     z_counter: usize,
     role_seq: usize,
@@ -569,12 +597,18 @@ impl PageWalker<'_> {
         clip_rect: Option<Rect2D>,
         in_insertion: bool,
     ) {
-        // Typst attaches each laid-out footnote and floating place fragment to its reference.
-        if let Some(parent) = group.parent {
+        // Typst attaches each laid-out footnote and floating place fragment (and split
+        // GridCell/TableCell fragments) to its parent reference. Only treat non-cell
+        // parents as out-of-flow deferred insertions so spilled grid/cols/table cells
+        // advance `seen_in_flow_content` on the spillover page.
+        let is_deferred_insertion = group
+            .parent
+            .is_some_and(|parent| !self.grid_cell_parents.contains(&parent.location));
+        if is_deferred_insertion && let Some(parent) = group.parent {
             self.slide_boundaries
                 .record_deferred_page(parent.location, self.page_num);
         }
-        let child_in_insertion = in_insertion || group.parent.is_some();
+        let child_in_insertion = in_insertion || is_deferred_insertion;
 
         let group_bbox = transform_rect(
             0.0,

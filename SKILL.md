@@ -50,8 +50,11 @@ Themes (all WCAG AA `>= 4.5:1`): `slate-light`, `slate-dark`, `editorial-light`,
 
 ## 4. Visual Craft & Common Pitfalls
 
+- Always use `@sculta/doc:0.1.0` structural primitives (`#doc-header`, `#cover-slide`, `#slide`, `#card`, `#metric`, `#table-clean`) instead of hand-rolling custom headers or cards.
 - Target 75–85% vertical slide fill: give `#cover-slide` 3 substantive `highlights` (value + 4–7 word label) or an `aside`, and anchor bottom-light slides with a full-width `#callout(variant: "hero")` or `#timeline`.
-- Prefer 1–2 restrained focal zones per slide over many small boxed fragments; percentage `#bar-chart`s auto-scale to `100%` when `max-val` is omitted (or pass `max-val: 100`).
+- For 2-page `letter` briefs, budget ~450–550 words (`#doc-header` + `#callout` + 2–3 compact tables/figures) to avoid `PAGE_COUNT_MISMATCH` repair loops.
+- Prefer 1–2 restrained focal zones per slide over many small boxed fragments; percentage `#bar-chart`s auto-scale to `100%` when `max-val` is omitted (or pass `max-val: 100`), and `#grid(equal-height: auto)` auto-disables past 2 nesting levels (`equal-height: false` opts out explicitly).
+- Code blocks and inline `#raw` default to AA-safe monochrome (`set raw(theme: none)`), dark-on-dark inside `variant: "hero"`, and automatically clamp to `>= min_font` floor (explicit smaller raw sizes are clamped up).
 - Never override `par(leading)` below `0.65em` or `stack(gap)` below `6pt` on body text (triggers vertical font-box `COLLISION`); keep embedded SVGs wide enough that labels stay legible (`>= 240pt` on briefs, `>= 320pt` on decks).
 - In markup (`[...]`), write single `\$2.4M`; inside quoted strings (`"..."`, e.g., `#metric("$2.4M")` or table cells), write plain `"$2.4M"` with **no backslash** (never `"\\$2.4M"`).
 - On dark themes (`slate-dark`, `midnight-dark`), prefer dark-theme SVG/PNG variants (`*_dark.svg`) or wrap light assets with `frame: true`.

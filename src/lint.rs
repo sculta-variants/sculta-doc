@@ -362,11 +362,22 @@ fn check_overflow(page: &ExtractedPage, safe_margin_pt: f64, diagnostics: &mut V
                 let page_free_pt = safe_rect
                     .map(|s| (s.y1 - container.bbox.y1).max(0.0))
                     .unwrap_or(0.0);
+                let dx = (container.bbox.x0 - text.bbox.x0)
+                    .max(text.bbox.x1 - container.bbox.x1)
+                    .max(0.0);
+                let dy = (container.bbox.y0 - text.bbox.y0)
+                    .max(text.bbox.y1 - container.bbox.y1)
+                    .max(0.0);
                 let hint = if container.role == "figure-ref" {
                     format!(
                         "Container `{cid}` overflows by {cont_over:.1}pt (height {:.1}pt, {:.1}pt free below to safe margin): shorten caption or lower figure width/height.",
                         container.bbox.height(),
                         page_free_pt
+                    )
+                } else if dx > dy {
+                    format!(
+                        "Container `{cid}` overflows horizontally by {cont_over:.1}pt (width {:.1}pt): widen column/grid track or shorten value/label.",
+                        container.bbox.width()
                     )
                 } else {
                     format!(

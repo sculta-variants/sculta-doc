@@ -34,6 +34,7 @@
   hero_muted: rgb("#cbd5e1"),
   hero_accent: rgb("#60a5fa"),
   hero_border: rgb("#334155"),
+  hero_chip: rgb("#1e293b"),
   on_accent: rgb("#ffffff"),
 ))
 
@@ -188,6 +189,7 @@
       hero_muted: rgb("#cbd5e1"),
       hero_accent: rgb("#93c5fd"),
       hero_border: rgb("#3b82f6"),
+      hero_chip: rgb("#0f172a"),
       on_accent: rgb("#0f172a"),
     )
   } else if theme == "editorial-light" {
@@ -213,6 +215,7 @@
       hero_muted: rgb("#d6cfc2"),
       hero_accent: rgb("#a5b4fc"),
       hero_border: rgb("#44403c"),
+      hero_chip: rgb("#292524"),
       on_accent: rgb("#ffffff"),
     )
   } else if theme == "midnight-dark" {
@@ -238,6 +241,7 @@
       hero_muted: rgb("#cbd5e1"),
       hero_accent: rgb("#7dd3fc"),
       hero_border: rgb("#38bdf8"),
+      hero_chip: rgb("#070d19"),
       on_accent: rgb("#0b1120"),
     )
   } else {
@@ -263,6 +267,7 @@
       hero_muted: rgb("#cbd5e1"),
       hero_accent: rgb("#60a5fa"),
       hero_border: rgb("#334155"),
+      hero_chip: rgb("#1e293b"),
       on_accent: rgb("#ffffff"),
     )
   }
@@ -544,6 +549,7 @@
     hero_muted: t.hero_muted,
     hero_accent: t.hero_accent,
     hero_border: t.hero_border,
+    hero_chip: t.hero_chip,
     on_accent: t.on_accent,
   ))
 
@@ -660,22 +666,37 @@
     set text(size: calc.max(resolved_body_font * 1.08, 10.5pt), weight: "bold", fill: t.accent)
     it
   }
-  show raw.where(block: false): it => highlight(
-    fill: t.surface_alt,
-    radius: 2pt,
-    extent: 1pt,
-    // Typst applies an internal 0.8em scale to raw text, so 1.15em yields 0.92x surrounding size
-    // (preserving 12pt deck -> 11.04pt and 9.5pt letter -> 8.74pt above lint floors).
-    text(font: ("JetBrains Mono", "DejaVu Sans Mono"), size: 1.15em, fill: t.ink, it),
-  )
-  show raw.where(block: true): it => block(
-    width: 100%,
-    inset: 9pt,
-    radius: 4pt,
-    fill: t.surface_alt,
-    stroke: 0.5pt + t.border,
-    text(font: ("JetBrains Mono", "DejaVu Sans Mono"), size: 1.15em, fill: t.ink, it),
-  )
+  set raw(theme: none)
+  let raw_floor = calc.max(resolved_min_font, defaults.floor)
+  show raw.where(block: false): it => context {
+    let in_hero = _sculta_hero_stack.get().last()
+    let raw_bg = if in_hero { t.hero_chip } else { t.surface_alt }
+    let raw_fg = if in_hero { t.hero_ink } else { t.ink }
+    // `text.size` here already includes raw's 0.8em show-set, so 1.15x yields 0.92x surrounding
+    // prose size, and `raw_floor` enforces an absolute floor inside smaller text scopes.
+    let raw_sz = calc.max(text.size * 1.15, raw_floor)
+    highlight(
+      fill: raw_bg,
+      radius: 2pt,
+      extent: 1pt,
+      text(font: ("JetBrains Mono", "DejaVu Sans Mono"), size: raw_sz, fill: raw_fg, it),
+    )
+  }
+  show raw.where(block: true): it => context {
+    let in_hero = _sculta_hero_stack.get().last()
+    let raw_bg = if in_hero { t.hero_chip } else { t.surface_alt }
+    let raw_fg = if in_hero { t.hero_ink } else { t.ink }
+    let raw_stroke = if in_hero { 0.5pt + t.hero_border } else { 0.5pt + t.border }
+    let raw_sz = calc.max(text.size * 1.15, raw_floor)
+    block(
+      width: 100%,
+      inset: 9pt,
+      radius: 4pt,
+      fill: raw_bg,
+      stroke: raw_stroke,
+      text(font: ("JetBrains Mono", "DejaVu Sans Mono"), size: raw_sz, fill: raw_fg, it),
+    )
+  }
   set par(leading: 0.75em, spacing: 0.9em)
   set list(spacing: 0.55em, marker: text(fill: t.accent, weight: "bold")[•])
   set enum(spacing: 0.55em)
@@ -1328,28 +1349,54 @@
         text(size: calc.max(defaults.body + 1pt, label_sz), weight: "bold", fill: cfg.ink, title)
         v(8pt)
       }
-      #std.stack(
-        dir: ttb,
-        spacing: row_gap,
-        ..items.map(it => {
+      #if items.len() > 0 {
+        let disps = items.map(it => if "display" in it { str(it.display) } else { str(it.at("value", default: "")) + unit })
+        let cells = ()
+        for (i, it) in items.enumerate() {
           let lbl = it.at("label", default: "")
           let val = float(it.at("value", default: 0))
           let frac = calc.max(0.02, calc.min(1.0, if "pct" in it { float(it.pct) } else { val / denom }))
-          let disp = if "display" in it { str(it.display) } else { str(it.at("value", default: "")) + unit }
+          let disp = disps.at(i)
           let tone = it.at("tone", default: "accent")
           let bar_col = _tone_pair(cfg, tone).fg
+          cells.push(text(size: row_text_sz, fill: cfg.ink, lbl))
+          cells.push(block(width: 100%, height: bar_h, radius: 3pt, fill: cfg.surface_alt, clip: true)[
+            #align(left, block(width: frac * 100%, height: bar_h, radius: 3pt, fill: bar_col))
+          ])
+          cells.push(text(size: row_text_sz, weight: "bold", fill: cfg.ink, disp))
+        }
+        layout(avail => {
+          let val_col = if avail.width != float.inf * 1pt and avail.width > 60pt {
+            let cap_w = avail.width * 0.28
+            let max_disp_w = calc.max(..disps.map(d => measure(text(size: row_text_sz, weight: "bold", d)).width))
+            if max_disp_w > cap_w {
+              let word_widths = disps
+                .map(d => d.split(regex("[ \\t\\n\\r]+")).filter(w => w != ""))
+                .flatten()
+                .map(w => measure(text(size: row_text_sz, weight: "bold", w)).width)
+              let max_word_w = if word_widths.len() > 0 { calc.max(..word_widths) } else { 0pt }
+              if max_word_w <= cap_w {
+                cap_w
+              } else if max_word_w + 1pt < max_disp_w and max_word_w + 1pt <= avail.width * 0.45 {
+                max_word_w + 1pt
+              } else {
+                auto
+              }
+            } else {
+              auto
+            }
+          } else {
+            auto
+          }
           std.grid(
-            columns: (32%, 1fr, auto),
+            columns: (32%, 1fr, val_col),
             column-gutter: 10pt,
-            align: horizon,
-            text(size: row_text_sz, fill: cfg.ink, lbl),
-            block(width: 100%, height: bar_h, radius: 3pt, fill: cfg.surface_alt, clip: true)[
-              #align(left, block(width: frac * 100%, height: bar_h, radius: 3pt, fill: bar_col))
-            ],
-            text(size: row_text_sz, weight: "bold", fill: cfg.ink, disp),
+            row-gutter: row_gap,
+            align: (left + horizon, horizon, right + horizon),
+            ..cells,
           )
-        }),
-      )
+        })
+      }
     ]
   }
 }
@@ -1558,8 +1605,12 @@
     let tbl_stroke = if variant == "boxed" {
       0.5pt + cfg.border
     } else {
-      (_, y) => if has_headers and y == 0 {
-        (bottom: 1.5pt + cfg.ink)
+      (x, y) => if has_headers and y == 0 {
+        if hl != none and x == hl {
+          (top: 2pt + cfg.accent, bottom: 1.5pt + cfg.accent)
+        } else {
+          (bottom: 1.5pt + cfg.ink)
+        }
       } else {
         (bottom: 0.5pt + cfg.divider)
       }
@@ -1578,7 +1629,7 @@
         inset: tbl_inset,
         stroke: tbl_stroke,
         fill: (x, y) => if has_headers and y == 0 {
-          if hl != none and x == hl { cfg.accent } else { cfg.surface_alt }
+          if hl != none and x == hl { cfg.accent_soft } else { cfg.surface_alt }
         } else if hl != none and x == hl {
           cfg.accent_soft
         } else if calc.odd(y) {
@@ -1587,7 +1638,7 @@
           cfg.bg
         },
         ..headers.enumerate().map(((i, h)) => {
-          let fg = if hl != none and i == hl { cfg.on_accent } else { cfg.ink }
+          let fg = if hl != none and i == hl { cfg.accent } else { cfg.ink }
           text(weight: "bold", fill: fg)[#h]
         }),
         ..body_cells,
@@ -1601,7 +1652,12 @@
     let cfg = _sculta_state.get()
     let in_hero = _sculta_hero_stack.get().last()
     let defaults = _format_defaults(cfg.format)
-    let cap_sz = calc.max(cfg.min_font, defaults.floor)
+    let is_deck = cfg.format == "deck-16x9" or cfg.format == "deck-4x3"
+    let cap_sz = if is_deck {
+      calc.max(defaults.floor, cfg.min_font)
+    } else {
+      calc.max(cfg.body_font - 1.5pt, defaults.floor, cfg.min_font)
+    }
     let cap_col = if in_hero { cfg.hero_muted } else { cfg.muted }
     // Include the caption's descenders in the tagged block's layout bounds.
     show figure.caption: set text(bottom-edge: "bounds", size: cap_sz, fill: cap_col)

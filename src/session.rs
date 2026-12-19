@@ -1189,10 +1189,10 @@ pub fn topic_reference(topic: &str) -> Value {
             "workflow": "Write full doc -> eval(out:[\"output.pdf\",\"proof_grid.png\"],pages:\"grid\"). CLI eval is strict (--strict is a no-op). View proof_grid.png once; if ok=true, pages match, and clean, stop. Use targeted edits, not rewrites.",
             "quick_api": "Themes: slate-light, slate-dark, editorial-light, midnight-dark. Calls: doc-setup(format:,theme:,min_font:,body_font:,version:,status:,date:,footer:), doc-header(title:,subtitle:,kicker:,meta:,tag:), cover-slide(title:,subtitle:,kicker:,meta:,tag:,highlights:,aside:), slide(title:,kicker:,subtitle:,footer:), section-page(title:,subtitle:,kicker:), cols(gutter:,widths:), grid(columns:,gutter:), stack(gap:), card(title:,density:,accent:,variant:\"panel\"|\"flat\"|\"hero\"), metric(value,label:,delta:,tone:,variant:), badge(label,tone:), bar-chart(items:,title:), timeline(items:), callout(tone:,title:,variant:), comparison(left-title:,right-title:), table-clean(headers:,rows:,align:,variant:,highlight-col:), figure-ref(path,caption:,width:,frame:).",
             "visual_craft": [
-                "Fill 75-85% height; give #cover-slide 3 highlights/aside; anchor bottom-light slides with hero #callout/#timeline.",
-                "Use 1-2 focal zones (avoid boxed clutter), #table-clean(highlight-col:1), and 1 hero anchor per deck.",
-                "% #bar-chart auto-scales to 100%; keep par(leading)>=0.65em, stack(gap)>=6pt, SVGs >=240pt brief / >=320pt deck.",
-                "Briefs: #doc-header. Escape \\$ in markup; plain \"$\" in strings. Dark: *_dark.svg or frame:true."
+                "Use @sculta/doc primitives (#doc-header,#cover-slide,#slide,#card,#metric,#table-clean), not custom chrome.",
+                "Fill 75-85% height; cover: 3 highlights/aside; anchor light slides w/ hero #callout/#timeline.",
+                "2p letter: ~450-550w (header+callout+2-3 tables/figs). Code defaults AA mono (raw(theme:none)).",
+                "Leading>=0.65em, stack>=6pt, SVG>=240pt/320pt. \\$ in markup; \"$\" in strings. Dark: *_dark.svg."
             ],
             "budgets_usable_pt": {
                 "deck-16x9": "888x365pt (m36, b13.5, f11, footer 30.5)",
