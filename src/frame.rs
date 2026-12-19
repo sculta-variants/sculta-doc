@@ -9,7 +9,9 @@ use typst::introspection::{Location as TypstLocation, MetadataElem, Tag};
 use typst::layout::{Frame, FrameItem, FrameKind, GroupItem, Point, Transform};
 use typst::pdf::{ArtifactElem, ArtifactKind};
 use typst::syntax::{Source, Span};
-use typst::visualize::{Color, Geometry, ImageFormat, Paint};
+use typst::visualize::{
+    Color, Curve, CurveItem, FillRule, Geometry, ImageFormat, ImageKind, Paint,
+};
 use typst_layout::PagedDocument;
 
 const OCCUPANCY_GRID_DIM: usize = 64;
@@ -75,6 +77,19 @@ pub struct ContainerRecord {
     pub utilization_pct: f64,
 }
 
+/// Minimum tall-glyph text discovered inside an embedded SVG image after placement scaling.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgMinText {
+    /// Rendered font size in points at the placed image scale.
+    pub rendered_font_pt: f64,
+    /// Effective font size in SVG viewBox user units (including ancestor `scale(...)`).
+    pub raw_font_units: f64,
+    /// SVG viewBox width (or intrinsic width fallback) in user units.
+    pub viewbox_width: f64,
+    /// Short snippet of the offending SVG text label.
+    pub snippet: String,
+}
+
 /// Flattened text run leaf with resolved page-space bounds, baseline, font, and fill.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextLeaf {
@@ -86,6 +101,8 @@ pub struct TextLeaf {
     pub z_index: usize,
     /// Page-space glyph bounding box in points.
     pub bbox: Rect2D,
+    /// Page-space font-em bounding box (ascender to descender) matching PDF font-box checks.
+    pub em_bbox: Rect2D,
     /// Transformed baseline Y coordinate in points.
     pub baseline_y: f64,
     /// Plain text content of the run.
@@ -108,6 +125,41 @@ pub struct TextLeaf {
     pub is_marginal: bool,
 }
 
+/// Flattened hollow border-ring curve stored in page-space coordinates so interior
+/// text skips its stroke color while text overlapping the border band still checks contrast.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HollowRing {
+    /// Closed flattened subpaths in page-space typographic points.
+    pub subpaths: Vec<Vec<(f64, f64)>>,
+    /// True when the curve uses `FillRule::EvenOdd`; false for `FillRule::NonZero`.
+    pub is_even_odd: bool,
+}
+
+impl HollowRing {
+    /// Returns true if any point on a 3x3 grid over `rect` (corners inset `0.25pt`)
+    /// lies inside the filled ring band.
+    #[must_use]
+    pub fn hits_rect(&self, rect: Rect2D) -> bool {
+        let w = rect.width();
+        let h = rect.height();
+        if w <= 0.0 || h <= 0.0 {
+            return false;
+        }
+        let dx = (w * 0.25).min(0.25);
+        let dy = (h * 0.25).min(0.25);
+        let xs = [rect.x0 + dx, 0.5 * (rect.x0 + rect.x1), rect.x1 - dx];
+        let ys = [rect.y0 + dy, 0.5 * (rect.y0 + rect.y1), rect.y1 - dy];
+        for &py in &ys {
+            for &px in &xs {
+                if point_in_subpaths(&self.subpaths, px, py, self.is_even_odd) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Flattened vector shape leaf with page-space bounds, fill, and stroke metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShapeLeaf {
@@ -123,6 +175,8 @@ pub struct ShapeLeaf {
     pub fill_rgba: Option<[u8; 4]>,
     /// True when shape fill uses a non-solid gradient or tiling pattern.
     pub has_complex_fill: bool,
+    /// Hollow border-ring geometry when Typst emits a rounded stroke as a filled curve.
+    pub hollow_ring: Option<HollowRing>,
     /// Solid stroke RGBA color if present.
     pub stroke_rgba: Option<[u8; 4]>,
     /// Stroke thickness in points (`0.0` if unstroked).
@@ -154,6 +208,8 @@ pub struct ImageLeaf {
     pub intrinsic_h: f64,
     /// True for raster formats (PNG, JPEG, GIF, WebP); false for vector (SVG, PDF).
     pub is_raster: bool,
+    /// Minimum tall-glyph text measured inside an embedded SVG image, if present.
+    pub svg_min_text: Option<SvgMinText>,
     /// Relative asset path recorded by `#figure-ref` when inside one.
     pub asset_path: Option<String>,
     /// Enclosing semantic container ID.
@@ -677,8 +733,20 @@ impl PageWalker<'_> {
         {
             return;
         }
+        let metrics = text.font.metrics();
+        let em_top = -metrics.ascender.at(text.size).to_pt().abs();
+        let em_bot = metrics.descender.at(text.size).to_pt().abs();
+        let mut em_bbox = transform_rect(x0, em_top, x1, em_bot, item_ts);
+        if !em_bbox.x0.is_finite()
+            || !em_bbox.y0.is_finite()
+            || !em_bbox.x1.is_finite()
+            || !em_bbox.y1.is_finite()
+        {
+            em_bbox = bbox;
+        }
         if let Some(clip) = clip_rect {
             bbox = intersect_bounds(bbox, clip);
+            em_bbox = intersect_bounds(em_bbox, clip);
             if bbox.area() <= 0.0 {
                 return;
             }
@@ -707,6 +775,7 @@ impl PageWalker<'_> {
             page: self.page_num,
             z_index,
             bbox,
+            em_bbox,
             baseline_y,
             text: text.text.to_string(),
             font_family,
@@ -729,6 +798,14 @@ impl PageWalker<'_> {
         owner_container_idx: &mut Option<usize>,
     ) {
         let local = shape.bbox(true);
+        let hollow_ring = if shape.stroke.is_none()
+            && shape.fill.is_some()
+            && let Geometry::Curve(curve) = &shape.geometry
+        {
+            extract_hollow_ring(curve, shape.fill_rule, local, item_ts)
+        } else {
+            None
+        };
         let mut bbox = transform_rect(
             local.min.x.to_pt(),
             local.min.y.to_pt(),
@@ -774,6 +851,7 @@ impl PageWalker<'_> {
             bbox,
             fill_rgba,
             has_complex_fill,
+            hollow_ring,
             stroke_rgba,
             stroke_width_pt,
             is_line,
@@ -802,6 +880,21 @@ impl PageWalker<'_> {
         self.z_counter += 1;
 
         let is_raster = matches!(image.format(), ImageFormat::Raster(_));
+        let svg_min_text = if let ImageKind::Svg(svg) = image.kind() {
+            std::str::from_utf8(svg.data().as_slice())
+                .ok()
+                .and_then(|xml| {
+                    inspect_svg_min_text(
+                        xml,
+                        image.width(),
+                        image.height(),
+                        bbox.width(),
+                        bbox.height(),
+                    )
+                })
+        } else {
+            None
+        };
         let line = resolve_line(self.main_source, span);
         let active = self.container_stack.last();
         let container_id = active.map(|c| c.id.clone());
@@ -815,6 +908,7 @@ impl PageWalker<'_> {
             intrinsic_w: image.width(),
             intrinsic_h: image.height(),
             is_raster,
+            svg_min_text,
             asset_path,
             container_id,
             line,
@@ -1140,5 +1234,649 @@ fn mark_grid(grid: &mut [bool], dim: usize, bounds: Rect2D, item: Rect2D) {
         for col in cx0..cx1.min(dim) {
             grid[row * dim + col] = true;
         }
+    }
+}
+
+struct SvgScope {
+    tag: String,
+    font_size: f64,
+    scale: f64,
+    ignored: bool,
+    in_text: bool,
+}
+
+fn inspect_svg_min_text(
+    svg_xml: &str,
+    intrinsic_w: f64,
+    intrinsic_h: f64,
+    rendered_w: f64,
+    rendered_h: f64,
+) -> Option<SvgMinText> {
+    if rendered_w <= 0.0 || rendered_h <= 0.0 {
+        return None;
+    }
+    let cleaned = strip_xml_comments(svg_xml);
+    let (vb_w, vb_h) = parse_svg_viewbox_dims(&cleaned).unwrap_or((intrinsic_w, intrinsic_h));
+    if vb_w <= 0.0 || vb_h <= 0.0 || !vb_w.is_finite() || !vb_h.is_finite() {
+        return None;
+    }
+    let base_scale = (rendered_w / vb_w).min(rendered_h / vb_h);
+    if base_scale <= 0.0 || !base_scale.is_finite() {
+        return None;
+    }
+
+    let mut stack: Vec<SvgScope> = Vec::new();
+    let mut best: Option<SvgMinText> = None;
+    let mut cursor = 0usize;
+    let bytes = cleaned.as_bytes();
+
+    while cursor < bytes.len() {
+        let Some(rel_lt) = cleaned[cursor..].find('<') else {
+            let tail = &cleaned[cursor..];
+            record_svg_text_candidate(tail, &stack, base_scale, vb_w, &mut best);
+            break;
+        };
+        let lt = cursor + rel_lt;
+        if lt > cursor {
+            record_svg_text_candidate(&cleaned[cursor..lt], &stack, base_scale, vb_w, &mut best);
+        }
+
+        if cleaned[lt..].starts_with("<![CDATA[") {
+            let body_start = lt + 9;
+            let Some(rel_end) = cleaned[body_start..].find("]]>") else {
+                break;
+            };
+            let body_end = body_start + rel_end;
+            record_svg_text_candidate(
+                &cleaned[body_start..body_end],
+                &stack,
+                base_scale,
+                vb_w,
+                &mut best,
+            );
+            cursor = body_end + 3;
+            continue;
+        }
+
+        let Some(tag_end) = find_xml_tag_end(&cleaned, lt + 1) else {
+            break;
+        };
+        let raw_tag = cleaned[lt + 1..tag_end].trim();
+        cursor = tag_end + 1;
+
+        if raw_tag.is_empty() || raw_tag.starts_with('?') || raw_tag.starts_with('!') {
+            continue;
+        }
+
+        if let Some(closing) = raw_tag.strip_prefix('/') {
+            let name = xml_tag_name(closing).to_ascii_lowercase();
+            if let Some(pos) = stack.iter().rposition(|s| s.tag == name) {
+                stack.truncate(pos);
+            }
+            continue;
+        }
+
+        let (tag_body, self_closing) = match raw_tag.strip_suffix('/') {
+            Some(stripped) => (stripped.trim(), true),
+            None => (raw_tag, false),
+        };
+        let name = xml_tag_name(tag_body).to_ascii_lowercase();
+        let attrs = tag_body[name.len().min(tag_body.len())..].trim();
+
+        let (parent_font, parent_scale, parent_ignored, parent_in_text) = match stack.last() {
+            Some(top) => (top.font_size, top.scale, top.ignored, top.in_text),
+            // Matches usvg 0.49 default root font size used by Typst 0.15 SVG rendering.
+            None => (12.0, 1.0, false, false),
+        };
+        let ignored = parent_ignored
+            || matches!(
+                name.as_str(),
+                "defs" | "style" | "title" | "desc" | "clippath" | "mask"
+            );
+        let in_text = !ignored && (parent_in_text || name == "text" || name == "tspan");
+
+        let font_size = parse_svg_font_size(attrs, parent_font).unwrap_or(parent_font);
+        let local_scale = parse_svg_transform_scale(attrs).unwrap_or(1.0);
+        let scale = parent_scale * local_scale;
+
+        if !self_closing {
+            stack.push(SvgScope {
+                tag: name,
+                font_size,
+                scale,
+                ignored,
+                in_text,
+            });
+        }
+    }
+
+    best
+}
+
+fn record_svg_text_candidate(
+    raw_text: &str,
+    stack: &[SvgScope],
+    base_scale: f64,
+    vb_w: f64,
+    best: &mut Option<SvgMinText>,
+) {
+    let Some(scope) = stack.last() else {
+        return;
+    };
+    if !scope.in_text || scope.ignored {
+        return;
+    }
+    let decoded = decode_xml_entities(raw_text);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let has_tall_word = trimmed.split_whitespace().any(svg_word_has_tall_glyph);
+    if !has_tall_word {
+        return;
+    }
+    let raw_font_units = scope.font_size * scope.scale;
+    if raw_font_units <= 0.0 || !raw_font_units.is_finite() {
+        return;
+    }
+    let rendered_font_pt = raw_font_units * base_scale;
+    let should_replace = match best {
+        Some(existing) => rendered_font_pt < existing.rendered_font_pt,
+        None => true,
+    };
+    if should_replace {
+        *best = Some(SvgMinText {
+            rendered_font_pt,
+            raw_font_units,
+            viewbox_width: vb_w,
+            snippet: truncate_chars(trimmed, 32),
+        });
+    }
+}
+
+fn strip_xml_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 4..];
+        if let Some(end) = after_start.find("-->") {
+            rest = &after_start[end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_xml_tag_end(input: &str, start: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (idx, b) in input[start..].bytes().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(start + idx),
+            None => {}
+        }
+    }
+    None
+}
+
+fn xml_tag_name(raw: &str) -> &str {
+    let end = raw
+        .find(|c: char| c.is_ascii_whitespace() || c == '/')
+        .unwrap_or(raw.len());
+    &raw[..end]
+}
+
+fn parse_svg_viewbox_dims(svg_xml: &str) -> Option<(f64, f64)> {
+    let mut cursor = 0usize;
+    while let Some(rel_lt) = svg_xml[cursor..].find('<') {
+        let lt = cursor + rel_lt;
+        let tag_end = find_xml_tag_end(svg_xml, lt + 1)?;
+        let raw_tag = svg_xml[lt + 1..tag_end].trim();
+        cursor = tag_end + 1;
+        if raw_tag.starts_with('/') || raw_tag.starts_with('?') || raw_tag.starts_with('!') {
+            continue;
+        }
+        let name = xml_tag_name(raw_tag).to_ascii_lowercase();
+        let local = name.rsplit(':').next().unwrap_or(name.as_str());
+        if local != "svg" {
+            continue;
+        }
+        let attrs = raw_tag[name.len().min(raw_tag.len())..].trim();
+        let vb = extract_xml_attr_case_insensitive(attrs, "viewBox")?;
+        let parts: Vec<f64> = vb
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f64>().ok())
+            .collect();
+        if parts.len() == 4 && parts[2] > 0.0 && parts[3] > 0.0 {
+            return Some((parts[2], parts[3]));
+        }
+        return None;
+    }
+    None
+}
+
+fn extract_xml_attr_case_insensitive(attrs: &str, target: &str) -> Option<String> {
+    let mut rest = attrs;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest == "/" {
+            break;
+        }
+        let name_end = rest
+            .find(|c: char| c.is_ascii_whitespace() || c == '=' || c == '/')
+            .unwrap_or(rest.len());
+        let name = &rest[..name_end];
+        rest = rest[name_end..].trim_start();
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let after_eq = after_eq.trim_start();
+        let mut chars = after_eq.chars();
+        let Some(quote) = chars.next() else {
+            break;
+        };
+        if quote != '"' && quote != '\'' {
+            let val_end = after_eq
+                .find(|c: char| c.is_ascii_whitespace() || c == '/')
+                .unwrap_or(after_eq.len());
+            let val = &after_eq[..val_end];
+            if name.eq_ignore_ascii_case(target) {
+                return Some(val.to_owned());
+            }
+            rest = &after_eq[val_end..];
+            continue;
+        }
+        let quoted_rest = &after_eq[quote.len_utf8()..];
+        let Some(close_idx) = quoted_rest.find(quote) else {
+            break;
+        };
+        let val = &quoted_rest[..close_idx];
+        if name.eq_ignore_ascii_case(target) {
+            return Some(val.to_owned());
+        }
+        rest = &quoted_rest[close_idx + quote.len_utf8()..];
+    }
+    None
+}
+
+fn parse_svg_font_size(attrs: &str, parent_font: f64) -> Option<f64> {
+    if let Some(style) = extract_xml_attr_case_insensitive(attrs, "style") {
+        let mut resolved = None;
+        for decl in style.split(';') {
+            if let Some((prop, val)) = decl.split_once(':') {
+                let prop = prop.trim();
+                let val = val.trim();
+                if prop.eq_ignore_ascii_case("font-size")
+                    && let Some(parsed) = parse_svg_length_units(val, parent_font)
+                {
+                    resolved = Some(parsed);
+                } else if prop.eq_ignore_ascii_case("font")
+                    && let Some(parsed) = parse_svg_font_shorthand(val, parent_font)
+                {
+                    resolved = Some(parsed);
+                }
+            }
+        }
+        if resolved.is_some() {
+            return resolved;
+        }
+    }
+    let raw = extract_xml_attr_case_insensitive(attrs, "font-size")?;
+    parse_svg_length_units(raw.trim(), parent_font)
+}
+
+fn parse_svg_font_shorthand(val: &str, parent_font: f64) -> Option<f64> {
+    for raw_tok in val.split_whitespace() {
+        let tok = raw_tok.split('/').next().unwrap_or(raw_tok).trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "italic"
+                | "oblique"
+                | "normal"
+                | "bold"
+                | "bolder"
+                | "lighter"
+                | "small-caps"
+                | "condensed"
+                | "expanded"
+                | "100"
+                | "200"
+                | "300"
+                | "400"
+                | "500"
+                | "600"
+                | "700"
+                | "800"
+                | "900"
+        ) {
+            continue;
+        }
+        return parse_svg_length_units(tok, parent_font);
+    }
+    None
+}
+
+fn parse_svg_length_units(raw: &str, parent_font: f64) -> Option<f64> {
+    let s = raw.trim();
+    if let Some(num) = s.strip_suffix("px").or_else(|| s.strip_suffix("PX")) {
+        let v = num.trim().parse::<f64>().ok()?;
+        return (v > 0.0 && v.is_finite()).then_some(v);
+    }
+    if let Some(num) = s.strip_suffix("pt").or_else(|| s.strip_suffix("PT")) {
+        let v = num.trim().parse::<f64>().ok()?;
+        return (v > 0.0 && v.is_finite()).then_some(v * 4.0 / 3.0);
+    }
+    if let Some(num) = s.strip_suffix("em").or_else(|| s.strip_suffix("EM")) {
+        let v = num.trim().parse::<f64>().ok()?;
+        return (v > 0.0 && v.is_finite()).then_some(v * parent_font);
+    }
+    if let Some(num) = s.strip_suffix('%') {
+        let v = num.trim().parse::<f64>().ok()?;
+        return (v > 0.0 && v.is_finite()).then_some(parent_font * v / 100.0);
+    }
+    let v = s.parse::<f64>().ok()?;
+    (v > 0.0 && v.is_finite()).then_some(v)
+}
+
+fn parse_svg_transform_scale(attrs: &str) -> Option<f64> {
+    let tf = extract_xml_attr_case_insensitive(attrs, "transform")?;
+    let mut scale = 1.0_f64;
+    let mut matched = false;
+    let mut rest = tf.as_str();
+    while let Some(open) = rest.find('(') {
+        let fn_name = rest[..open]
+            .rsplit(|c: char| c.is_ascii_whitespace() || c == ',' || c == ')')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(')') else {
+            break;
+        };
+        let args: Vec<f64> = after_open[..close]
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f64>().ok())
+            .collect();
+        if fn_name == "scale" && !args.is_empty() {
+            let sx = args[0].abs();
+            let sy = args.get(1).copied().unwrap_or(args[0]).abs();
+            let s = sx.min(sy);
+            if s > 0.0 && s.is_finite() {
+                scale *= s;
+                matched = true;
+            }
+        } else if fn_name == "matrix" && args.len() == 6 {
+            let sx = (args[0] * args[0] + args[1] * args[1]).sqrt();
+            let sy = (args[2] * args[2] + args[3] * args[3]).sqrt();
+            let s = sx.min(sy);
+            if s > 0.0 && s.is_finite() {
+                scale *= s;
+                matched = true;
+            }
+        }
+        rest = &after_open[close + 1..];
+    }
+    matched.then_some(scale)
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            out.push('&');
+            out.push_str(after);
+            return out;
+        };
+        let entity = &after[..semi];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                if let Ok(code) = u32::from_str_radix(&entity[2..], 16)
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                }
+            }
+            _ if entity.starts_with('#') => {
+                if let Ok(code) = entity[1..].parse::<u32>()
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                }
+            }
+            _ => {
+                out.push('&');
+                out.push_str(entity);
+                out.push(';');
+            }
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn svg_word_has_tall_glyph(word: &str) -> bool {
+    let mut alnum_count = 0usize;
+    let mut has_tall = false;
+    for ch in word.chars() {
+        if ch.is_alphanumeric() {
+            alnum_count += 1;
+            if ch.is_uppercase()
+                || ch.is_ascii_digit()
+                || matches!(
+                    ch,
+                    'b' | 'd' | 'f' | 'h' | 'k' | 'l' | 't' | 'p' | 'g' | 'j' | 'q' | 'y'
+                )
+            {
+                has_tall = true;
+            }
+        }
+    }
+    alnum_count >= 2 && has_tall
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut iter = text.chars();
+    let prefix: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn point_in_subpaths(subpaths: &[Vec<(f64, f64)>], px: f64, py: f64, is_even_odd: bool) -> bool {
+    let mut winding = 0_i32;
+    for poly in subpaths {
+        if poly.len() < 3 {
+            continue;
+        }
+        let mut prev = poly[poly.len() - 1];
+        for &curr in poly {
+            if prev.1 <= py {
+                if curr.1 > py
+                    && ((curr.0 - prev.0) * (py - prev.1) - (px - prev.0) * (curr.1 - prev.1)) > 0.0
+                {
+                    winding += 1;
+                }
+            } else if curr.1 <= py
+                && ((curr.0 - prev.0) * (py - prev.1) - (px - prev.0) * (curr.1 - prev.1)) < 0.0
+            {
+                winding -= 1;
+            }
+            prev = curr;
+        }
+    }
+    if is_even_odd {
+        winding % 2 != 0
+    } else {
+        winding != 0
+    }
+}
+
+/// Detects hollow border-ring `Curve` shapes emitted by Typst's `fill_segment` for
+/// rounded bordered blocks and preserves their flattened page-space subpaths so interior
+/// text ignores the border while text overlapping the border band still checks contrast.
+fn extract_hollow_ring(
+    curve: &Curve,
+    fill_rule: FillRule,
+    local: typst::layout::Rect,
+    item_ts: Transform,
+) -> Option<HollowRing> {
+    use typst::layout::Abs;
+
+    let x0 = local.min.x.to_pt();
+    let y0 = local.min.y.to_pt();
+    let x1 = local.max.x.to_pt();
+    let y1 = local.max.y.to_pt();
+    let w = x1 - x0;
+    let h = y1 - y0;
+    let bbox_area = w * h;
+    if w <= 2.0 || h <= 2.0 || !bbox_area.is_finite() {
+        return None;
+    }
+
+    let to_page = |pt: (f64, f64)| -> (f64, f64) {
+        let p = Point::new(Abs::pt(pt.0), Abs::pt(pt.1)).transform(item_ts);
+        (p.x.to_pt(), p.y.to_pt())
+    };
+
+    let mut local_subpaths: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut page_subpaths: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut cur_local: Vec<(f64, f64)> = Vec::new();
+    let mut cur_page: Vec<(f64, f64)> = Vec::new();
+    let mut cur = (0.0_f64, 0.0_f64);
+    let mut start = (0.0_f64, 0.0_f64);
+    let mut signed_area_2 = 0.0_f64;
+
+    let flush = |cur_l: &mut Vec<(f64, f64)>,
+                 cur_p: &mut Vec<(f64, f64)>,
+                 out_l: &mut Vec<Vec<(f64, f64)>>,
+                 out_p: &mut Vec<Vec<(f64, f64)>>| {
+        if cur_l.len() >= 3 {
+            out_l.push(std::mem::take(cur_l));
+            out_p.push(std::mem::take(cur_p));
+        } else {
+            cur_l.clear();
+            cur_p.clear();
+        }
+    };
+
+    for item in &curve.0 {
+        match *item {
+            CurveItem::Move(pt) => {
+                if !cur_local.is_empty() {
+                    if (cur.0 - start.0).abs() > 1e-6 || (cur.1 - start.1).abs() > 1e-6 {
+                        signed_area_2 += cur.0 * start.1 - start.0 * cur.1;
+                    }
+                    flush(
+                        &mut cur_local,
+                        &mut cur_page,
+                        &mut local_subpaths,
+                        &mut page_subpaths,
+                    );
+                }
+                cur = (pt.x.to_pt(), pt.y.to_pt());
+                start = cur;
+                cur_local.push(cur);
+                cur_page.push(to_page(cur));
+            }
+            CurveItem::Line(pt) => {
+                let next = (pt.x.to_pt(), pt.y.to_pt());
+                signed_area_2 += cur.0 * next.1 - next.0 * cur.1;
+                cur_local.push(next);
+                cur_page.push(to_page(next));
+                cur = next;
+            }
+            CurveItem::Cubic(c1, c2, end) => {
+                let p0 = cur;
+                let p1 = (c1.x.to_pt(), c1.y.to_pt());
+                let p2 = (c2.x.to_pt(), c2.y.to_pt());
+                let p3 = (end.x.to_pt(), end.y.to_pt());
+                let mut prev = p0;
+                for step in 1..=6 {
+                    let t = f64::from(step) / 6.0;
+                    let mt = 1.0 - t;
+                    let next = (
+                        mt * mt * mt * p0.0
+                            + 3.0 * mt * mt * t * p1.0
+                            + 3.0 * mt * t * t * p2.0
+                            + t * t * t * p3.0,
+                        mt * mt * mt * p0.1
+                            + 3.0 * mt * mt * t * p1.1
+                            + 3.0 * mt * t * t * p2.1
+                            + t * t * t * p3.1,
+                    );
+                    signed_area_2 += prev.0 * next.1 - next.0 * prev.1;
+                    cur_local.push(next);
+                    cur_page.push(to_page(next));
+                    prev = next;
+                }
+                cur = p3;
+            }
+            CurveItem::Close => {
+                if (cur.0 - start.0).abs() > 1e-6 || (cur.1 - start.1).abs() > 1e-6 {
+                    signed_area_2 += cur.0 * start.1 - start.0 * cur.1;
+                }
+                flush(
+                    &mut cur_local,
+                    &mut cur_page,
+                    &mut local_subpaths,
+                    &mut page_subpaths,
+                );
+                cur = start;
+            }
+        }
+    }
+    if !cur_local.is_empty() {
+        if (cur.0 - start.0).abs() > 1e-6 || (cur.1 - start.1).abs() > 1e-6 {
+            signed_area_2 += cur.0 * start.1 - start.0 * cur.1;
+        }
+        flush(
+            &mut cur_local,
+            &mut cur_page,
+            &mut local_subpaths,
+            &mut page_subpaths,
+        );
+    }
+
+    let is_even_odd = matches!(fill_rule, FillRule::EvenOdd);
+    let center_inside = point_in_subpaths(
+        &local_subpaths,
+        0.5 * (x0 + x1),
+        0.5 * (y0 + y1),
+        is_even_odd,
+    );
+    let fill_fraction = (signed_area_2.abs() * 0.5) / bbox_area;
+    if !center_inside && fill_fraction < 0.50 {
+        Some(HollowRing {
+            subpaths: page_subpaths,
+            is_even_odd,
+        })
+    } else {
+        None
     }
 }

@@ -480,7 +480,7 @@ fn check_overflow(page: &ExtractedPage, safe_margin_pt: f64, diagnostics: &mut V
 }
 
 fn check_collisions(page: &ExtractedPage, diagnostics: &mut Vec<Diagnostic>) {
-    // 1. Text vs Text overlaps via R-tree.
+    // 1. Text vs Text overlaps via R-tree (tight ink boxes + cross-line font-em boxes).
     let text_items: Vec<SpatialItem<usize>> = page
         .texts
         .iter()
@@ -489,6 +489,7 @@ fn check_collisions(page: &ExtractedPage, diagnostics: &mut Vec<Diagnostic>) {
             rect: t.bbox,
         })
         .collect();
+    let mut reported_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
 
     for (id_a, id_b, area) in find_overlaps(&text_items, COLLISION_MIN_AREA_PT2) {
         let a = &page.texts[id_a];
@@ -501,6 +502,7 @@ fn check_collisions(page: &ExtractedPage, diagnostics: &mut Vec<Diagnostic>) {
                 continue;
             }
         }
+        reported_pairs.insert((id_a.min(id_b), id_a.max(id_b)));
         let target = a
             .container_id
             .clone()
@@ -527,6 +529,64 @@ fn check_collisions(page: &ExtractedPage, diagnostics: &mut Vec<Diagnostic>) {
             limit: Some(COLLISION_MIN_AREA_PT2),
             hint: Some(String::from(
                 "Separate text blocks with stack/cols spacing or remove overlapping #place.",
+            )),
+        });
+    }
+
+    let em_text_items: Vec<SpatialItem<usize>> = page
+        .texts
+        .iter()
+        .map(|t| SpatialItem {
+            id: t.id,
+            rect: t.em_bbox,
+        })
+        .collect();
+
+    for (id_a, id_b, area) in find_overlaps(&em_text_items, COLLISION_MIN_AREA_PT2) {
+        if reported_pairs.contains(&(id_a.min(id_b), id_a.max(id_b))) {
+            continue;
+        }
+        let a = &page.texts[id_a];
+        let b = &page.texts[id_b];
+        let min_font = a.font_size_pt.min(b.font_size_pt).max(1.0);
+        let same_baseline = (a.baseline_y - b.baseline_y).abs() <= 0.25 * min_font;
+        if same_baseline {
+            continue;
+        }
+        let min_em_h = a.em_bbox.height().min(b.em_bbox.height()).max(1.0);
+        let vert_overlap =
+            (a.em_bbox.y1.min(b.em_bbox.y1) - a.em_bbox.y0.max(b.em_bbox.y0)).max(0.0);
+        if vert_overlap <= 0.15 * min_em_h {
+            continue;
+        }
+        reported_pairs.insert((id_a.min(id_b), id_a.max(id_b)));
+        let target = a
+            .container_id
+            .clone()
+            .or_else(|| b.container_id.clone())
+            .unwrap_or_else(|| format!("page_{}", page.page));
+        let inter = intersect_rect(a.em_bbox, b.em_bbox);
+        diagnostics.push(Diagnostic {
+            code: DiagnosticCode::Collision,
+            severity: Severity::Error,
+            target: Some(target),
+            location: Some(Location {
+                page: Some(page.page),
+                line: a.line.or(b.line),
+                bbox: Some([inter.x0, inter.y0, inter.x1, inter.y1]),
+            }),
+            message: format!(
+                "Font-em boxes of `{}` and `{}` overlap vertically on page {} (area {:.1}pt^2).",
+                snippet(&a.text),
+                snippet(&b.text),
+                page.page,
+                area
+            ),
+            measured: Some(round_1(area)),
+            limit: Some(COLLISION_MIN_AREA_PT2),
+            hint: Some(format!(
+                "Lines overlap vertically by {vert_overlap:.1}pt (PDF font-box collision). \
+                 Increase par(leading) >= 0.65em or stack(gap) >= 6pt."
             )),
         });
     }
@@ -851,6 +911,12 @@ fn text_needs_pixel_sampling(page: &ExtractedPage, text: &TextLeaf) -> bool {
         if shape.z_index >= text.z_index {
             continue;
         }
+        if let Some(ring) = &shape.hollow_ring {
+            if ring.hits_rect(text.bbox) {
+                return true;
+            }
+            continue;
+        }
         let overlap = text.bbox.intersection_area(&shape.bbox);
         if overlap > 0.5
             && (shape.has_complex_fill || (shape.fill_rgba.is_some() && overlap < 0.98 * text_area))
@@ -869,6 +935,9 @@ fn resolve_solid_background_behind_text(page: &ExtractedPage, text: &TextLeaf) -
     for shape in &page.shapes {
         if shape.z_index >= text.z_index {
             break;
+        }
+        if shape.hollow_ring.is_some() {
+            continue;
         }
         if let Some(fill) = shape.fill_rgba
             && text.bbox.intersection_area(&shape.bbox) >= 0.5 * text_area
@@ -1017,6 +1086,46 @@ fn check_typography_page(
             measured: Some(round_1(text.font_size_pt)),
             limit: Some(limit),
             hint: Some(format!("Increase text size to >= {floor:.1}pt.")),
+        });
+    }
+
+    // Embedded SVG scaled text-height floor matching independent PDF oracle (`0.70 * suite min_font_pt`).
+    let svg_floor = match format {
+        "deck-16x9" | "deck-4x3" => configured_min_pt.max(11.0) * 0.70,
+        "poster-a1" => 14.0 * 0.70,
+        _ => 9.0 * 0.70,
+    };
+    for img in &page.images {
+        let Some(svg_min) = &img.svg_min_text else {
+            continue;
+        };
+        if svg_min.rendered_font_pt + 0.05 >= svg_floor {
+            continue;
+        }
+        let min_width_pt =
+            ((svg_floor / svg_min.raw_font_units.max(0.1)) * svg_min.viewbox_width).ceil();
+        let target = img
+            .container_id
+            .clone()
+            .unwrap_or_else(|| format!("page_{}.image_{}", page.page, img.id));
+        diagnostics.push(Diagnostic {
+            code: DiagnosticCode::Typography,
+            severity: Severity::Error,
+            target: Some(target),
+            location: Some(Location {
+                page: Some(page.page),
+                line: img.line,
+                bbox: Some([img.bbox.x0, img.bbox.y0, img.bbox.x1, img.bbox.y1]),
+            }),
+            message: format!(
+                "Embedded SVG #{} text `{}` renders at {:.1}pt (< {:.1}pt legibility floor for format `{format}`).",
+                img.id, svg_min.snippet, svg_min.rendered_font_pt, svg_floor
+            ),
+            measured: Some(round_1(svg_min.rendered_font_pt)),
+            limit: Some(round_1(svg_floor)),
+            hint: Some(format!(
+                "Increase figure width to >= {min_width_pt:.0}pt or enlarge text inside the SVG."
+            )),
         });
     }
 

@@ -38,6 +38,131 @@
 ))
 
 #let _sculta_hero_stack = state("sculta-hero-stack", (false,))
+#let _sculta_grid_row = state("sculta-grid-row", (none,))
+#let _sculta_grid_depth = state("sculta-grid-depth", 0)
+#let _ctx_func = (context {}).func()
+#let _is_grid_special(it) = type(it) == content and it.func() in (std.grid.cell, std.grid.hline, std.grid.vline, std.grid.header, std.grid.footer)
+
+#let _page_dims(format) = {
+  if format == "deck-16x9" {
+    (width: 960pt, height: 540pt)
+  } else if format == "deck-4x3" {
+    (width: 800pt, height: 600pt)
+  } else if format == "letter" {
+    (width: 612pt, height: 792pt)
+  } else if format == "a4" {
+    (width: 595.28pt, height: 841.89pt)
+  } else if format == "poster-a1" {
+    (width: 1683.78pt, height: 2383.94pt)
+  } else {
+    (width: 960pt, height: 540pt)
+  }
+}
+
+#let _remaining_page_height(cfg, avail_h) = {
+  let pg_h = _page_dims(cfg.format).height
+  let is_deck = cfg.format == "deck-16x9" or cfg.format == "deck-4x3"
+  let is_brief = cfg.format == "letter" or cfg.format == "a4"
+  let footer_reserve = if is_deck {
+    cfg.min_font * 1.5 + 14pt
+  } else if is_brief {
+    if cfg.min_font <= 9.5pt { 26pt } else { cfg.min_font * 1.5 + 14pt }
+  } else {
+    0pt
+  }
+  calc.min(avail_h, pg_h - cfg.safe_margin - footer_reserve - here().position().y)
+}
+
+#let _with_grid_row(row_info, body) = {
+  if type(body) != content {
+    body
+  } else if _is_grid_special(body) {
+    if body.func() == std.grid.cell and body.has("body") {
+      let f = body.fields()
+      let inner = f.remove("body")
+      std.grid.cell(..f)[#_sculta_grid_row.update(s => s + (row_info,))#inner#_sculta_grid_row.update(s => s.slice(0, calc.max(1, s.len() - 1)))]
+    } else {
+      body
+    }
+  } else {
+    [#_sculta_grid_row.update(s => s + (row_info,))#body#_sculta_grid_row.update(s => s.slice(0, calc.max(1, s.len() - 1)))]
+  }
+}
+
+#let _query_grid_cells(grid_loc) = {
+  let end_meta = query(selector(<sculta-grid-end>).after(grid_loc)).find(m => m.value == grid_loc)
+  if end_meta != none {
+    query(selector(<sculta-grid-cell>).after(grid_loc).before(end_meta.location()))
+      .filter(m => m.value.grid_loc == grid_loc)
+  } else {
+    ()
+  }
+}
+
+#let _resolve_grid_panel(cfg, height, row_info, render_panel) = {
+  if height != auto or row_info == none {
+    render_panel(height, true)
+  } else {
+    layout(avail => {
+      let finite_w = avail.width != float.inf * 1pt and avail.width > 20pt
+      if not finite_w {
+        render_panel(auto, true)
+      } else {
+        let nat_h = measure(width: avail.width, render_panel(auto, false)).height
+        [#metadata((grid_loc: row_info.grid_loc, row: row_info.row, cell: row_info.cell, h: nat_h)) <sculta-grid-cell>]
+        let row_cells = _query_grid_cells(row_info.grid_loc).filter(m => m.value.row == row_info.row)
+        let counts = (:)
+        for m in row_cells {
+          let ck = str(m.value.cell)
+          counts.insert(ck, counts.at(ck, default: 0) + 1)
+        }
+        let all_single_panel = counts.len() >= 2 and counts.values().all(n => n == 1)
+        let sibling_hs = row_cells.map(m => m.value.h)
+        let min_h = if sibling_hs.len() > 0 { calc.min(..sibling_hs) } else { nat_h }
+        let max_h = if sibling_hs.len() > 0 { calc.max(..sibling_hs) } else { nat_h }
+        let is_brief = cfg.format == "letter" or cfg.format == "a4"
+        let remaining_h = _remaining_page_height(cfg, avail.height)
+        let fits_page = if is_brief { max_h <= remaining_h - 4pt } else { max_h <= avail.height }
+        let stretch_h = if all_single_panel and max_h > 0pt and fits_page and (max_h - min_h) <= 140pt {
+          max_h
+        } else {
+          auto
+        }
+        render_panel(stretch_h, true)
+      }
+    })
+  }
+}
+
+#let _unwrap_single(item) = {
+  if type(item) == content and item.has("children") {
+    let meaningful = item.children.filter(c => {
+      if c == [ ] or c == parbreak() or c == linebreak() {
+        false
+      } else if c.has("text") and c.text.trim() == "" {
+        false
+      } else {
+        true
+      }
+    })
+    if meaningful.len() == 1 {
+      _unwrap_single(meaningful.first())
+    } else {
+      meaningful
+    }
+  } else {
+    (item,)
+  }
+}
+
+#let _is_single_cell_item(item) = {
+  if type(item) != content or _is_grid_special(item) {
+    false
+  } else {
+    let parts = _unwrap_single(item)
+    parts.len() == 2 and type(parts.at(0)) == content and parts.at(0).func() == metadata and parts.at(0).at("label", default: none) == <sculta-panel> and type(parts.at(1)) == content and parts.at(1).func() == _ctx_func
+  }
+}
 
 #let _theme_tokens(theme) = {
   if theme == "slate-dark" {
@@ -143,25 +268,9 @@
   }
 }
 
-#let _page_dims(format) = {
-  if format == "deck-16x9" {
-    (width: 960pt, height: 540pt)
-  } else if format == "deck-4x3" {
-    (width: 800pt, height: 600pt)
-  } else if format == "letter" {
-    (width: 612pt, height: 792pt)
-  } else if format == "a4" {
-    (width: 595.28pt, height: 841.89pt)
-  } else if format == "poster-a1" {
-    (width: 1683.78pt, height: 2383.94pt)
-  } else {
-    (width: 960pt, height: 540pt)
-  }
-}
-
 #let _format_defaults(format) = {
   if format == "deck-16x9" or format == "deck-4x3" {
-    (floor: 11pt, body: 13.5pt, margin: 36pt, title: if format == "deck-16x9" { 27pt } else { 25pt }, cover: if format == "deck-16x9" { 40pt } else { 34pt }, metric: 30pt)
+    (floor: 11pt, body: 13.5pt, margin: 36pt, title: if format == "deck-16x9" { 27pt } else { 25pt }, cover: if format == "deck-16x9" { 44pt } else { 36pt }, metric: 32pt)
   } else if format == "poster-a1" {
     (floor: 14pt, body: 19pt, margin: 56pt, title: 46pt, cover: 52pt, metric: 42pt)
   } else {
@@ -303,6 +412,7 @@
   height: auto,
   inset: 12pt,
   breakable: true,
+  tagged: true,
   body,
 ) = {
   if accent == none {
@@ -311,11 +421,11 @@
       height: height,
       breakable: breakable,
       inset: inset,
-      radius: 5pt,
+      radius: 6pt,
       fill: fill,
       stroke: border,
     )[
-      #_container_tag(id, role)
+      #if tagged { _container_tag(id, role) }
       #body
     ]
   } else if edge == "left" {
@@ -324,11 +434,11 @@
       height: height,
       breakable: breakable,
       inset: 0pt,
-      radius: 0pt,
+      radius: (top-right: 6pt, bottom-right: 6pt),
       fill: fill,
       stroke: border,
     )[
-      #_container_tag(id, role)
+      #if tagged { _container_tag(id, role) }
       #std.grid(
         columns: (strip, 1fr),
         rows: if height != auto { (1fr,) } else { auto },
@@ -342,35 +452,25 @@
         ),
       )
     ]
-  } else if height != auto {
-    block(
-      width: 100%,
-      height: height,
-      breakable: breakable,
-      inset: 0pt,
-      radius: 0pt,
-      fill: fill,
-      stroke: border,
-    )[
-      #_container_tag(id, role)
-      #std.grid(
-        rows: (strip, 1fr),
-        block(width: 100%, height: strip, fill: accent),
-        block(width: 100%, height: 100%, inset: inset, body),
-      )
-    ]
   } else {
     block(
       width: 100%,
       height: height,
       breakable: breakable,
       inset: 0pt,
-      radius: 0pt,
+      radius: 6pt,
       fill: fill,
       stroke: border,
     )[
-      #_container_tag(id, role)
-      #block(width: 100%, height: strip, above: 0pt, below: 0pt, fill: accent)
+      #if tagged { _container_tag(id, role) }
+      #block(
+        width: 100%,
+        height: strip,
+        above: 0pt,
+        below: 0pt,
+        radius: (top-left: 5.5pt, top-right: 5.5pt),
+        fill: accent,
+      )
       #block(width: 100%, inset: inset, above: 0pt, below: 0pt, body)
     ]
   }
@@ -522,6 +622,11 @@
     } else {
       none
     },
+    background: if is_deck {
+      align(top, block(width: 100%, height: 3.5pt, fill: t.accent))
+    } else {
+      none
+    },
     fill: t.bg,
   )
   set text(
@@ -555,11 +660,10 @@
     set text(size: calc.max(resolved_body_font * 1.08, 10.5pt), weight: "bold", fill: t.accent)
     it
   }
-  show raw.where(block: false): it => box(
+  show raw.where(block: false): it => highlight(
     fill: t.surface_alt,
-    inset: (x: 1.5pt, y: 0pt),
-    outset: (y: 0.4pt),
     radius: 2pt,
+    extent: 1pt,
     // Typst applies an internal 0.8em scale to raw text, so 1.15em yields 0.92x surrounding size
     // (preserving 12pt deck -> 11.04pt and 9.5pt letter -> 8.74pt above lint floors).
     text(font: ("JetBrains Mono", "DejaVu Sans Mono"), size: 1.15em, fill: t.ink, it),
@@ -648,14 +752,14 @@
   context {
     let cfg = _sculta_state.get()
     let pair = if tone == "hero" {
-      (fg: cfg.hero_accent, bg: cfg.hero_bg)
+      (fg: cfg.hero_bg, bg: cfg.hero_accent)
     } else {
       _tone_pair(cfg, tone)
     }
     let font_sz = calc.max(cfg.min_font, if cfg.format == "poster-a1" { 14pt } else if cfg.format == "deck-16x9" or cfg.format == "deck-4x3" { 11pt } else { 8.5pt })
     box(
       fill: pair.bg,
-      stroke: (if tone == "hero" { 0.75pt } else { 0.5pt }) + pair.fg,
+      stroke: if tone == "hero" { none } else { 0.5pt + pair.fg },
       radius: 99pt,
       inset: (x: 8.5pt, y: 4.5pt),
       baseline: 12%,
@@ -750,6 +854,13 @@
       (highlights,)
     }
     let accent_cycle = (cfg.accent, cfg.accent_2, cfg.ink)
+    let compact_highlights = is_landscape and highlight_items.len() <= 2
+    let hl_val_sz = if compact_highlights { 32pt } else if is_landscape { 28pt } else { 22pt }
+    let hl_inset = if compact_highlights { (x: 18pt, y: 18pt) } else if is_landscape { (x: 18pt, y: 14pt) } else { (x: 14pt, y: 10pt) }
+    let hl_label_sz = calc.max(defaults.body - 1pt, floor_sz)
+    let hl_inner_gap = if compact_highlights { 12pt } else if is_landscape { 10pt } else { 8pt }
+    let hl_gap = if compact_highlights { 16pt } else if is_landscape { 12pt } else { 10pt }
+    let cover_subtitle_sz = calc.max(defaults.body + 2.5pt, floor_sz)
     let render_highlight_card = (i, item) => {
       let item_tone = if type(item) == dictionary { item.at("tone", default: auto) } else { auto }
       let item_accent = if item_tone == auto { accent_cycle.at(calc.rem(i, 3)) } else { _tone_pair(cfg, item_tone).fg }
@@ -760,16 +871,16 @@
         border: 0.75pt + cfg.border,
         accent: item_accent,
         edge: "left",
-        strip: 3.5pt,
-        inset: (x: 14pt, y: 10pt),
+        strip: 4pt,
+        inset: hl_inset,
         breakable: false,
       )[
         #if type(item) == dictionary {
           std.stack(
             dir: ttb,
-            spacing: 6pt,
-            text(size: 22pt, weight: "bold", fill: item_accent, _as_content(item.at("value", default: ""))),
-            text(size: floor_sz, fill: cfg.muted, _as_content(item.at("label", default: ""))),
+            spacing: hl_inner_gap,
+            text(size: hl_val_sz, weight: "bold", fill: item_accent, _as_content(item.at("value", default: ""))),
+            text(size: hl_label_sz, fill: cfg.muted, _as_content(item.at("label", default: ""))),
           )
         } else {
           text(size: calc.max(defaults.body, floor_sz), weight: "bold", fill: cfg.ink, _as_content(item))
@@ -816,7 +927,8 @@
               #text(size: defaults.cover, weight: "bold", fill: cfg.ink, title)
             ]
             #if subtitle != none {
-              text(size: calc.max(defaults.body + 1.5pt, floor_sz), fill: cfg.muted, subtitle)
+              set par(leading: 0.72em)
+              text(size: cover_subtitle_sz, fill: cfg.muted, subtitle)
             }
             #if aside != none and highlight_items.len() > 0 {
               v(16pt)
@@ -833,7 +945,7 @@
           } else {
             std.stack(
               dir: ttb,
-              spacing: 10pt,
+              spacing: hl_gap,
               ..highlight_items.enumerate().map(((i, item)) => render_highlight_card(i, item)),
             )
           },
@@ -859,7 +971,8 @@
           ]
           #if subtitle != none {
             block(width: 92%)[
-              #text(size: calc.max(defaults.body + 1.5pt, floor_sz), fill: cfg.muted, subtitle)
+              #set par(leading: 0.72em)
+              #text(size: cover_subtitle_sz, fill: cfg.muted, subtitle)
             ]
           }
         ]
@@ -967,27 +1080,74 @@
   std.grid(
     columns: col_spec,
     column-gutter: gutter,
-    ..items,
+    ..items.map(it => _with_grid_row(none, it)),
   )
 }
 
-#let grid(columns: 2, gutter: 14pt, row-gutter: 14pt, id: none, ..children) = {
+#let grid(columns: 2, gutter: 14pt, row-gutter: 14pt, equal-height: auto, id: none, ..children) = {
   _tag(id, "grid")
-  std.grid(
-    columns: columns,
-    column-gutter: gutter,
-    row-gutter: row-gutter,
-    ..children.pos(),
-  )
+  let items = children.pos()
+  let has_special = items.any(_is_grid_special)
+  let has_panel_row = not has_special and equal-height != false and type(columns) == int and columns >= 2 and items.len() >= 2 and range(calc.ceil(items.len() / columns)).any(r => {
+    let row_items = items.slice(r * columns, calc.min((r + 1) * columns, items.len()))
+    row_items.filter(_is_single_cell_item).len() >= 2
+  })
+  if has_panel_row {
+    [#_sculta_grid_depth.update(d => d + 1)#context {
+      let depth = _sculta_grid_depth.get()
+      if depth > 2 {
+        std.grid(
+          columns: columns,
+          column-gutter: gutter,
+          row-gutter: row-gutter,
+          ..items.map(it => _with_grid_row(none, it)),
+        )
+      } else {
+        let grid_loc = here()
+        let num_rows = calc.ceil(items.len() / columns)
+        let tagged = ()
+        for r in range(num_rows) {
+          let start = r * columns
+          let stop = calc.min(start + columns, items.len())
+          let row_items = items.slice(start, stop)
+          if row_items.len() >= 2 {
+            for (c, it) in row_items.enumerate() {
+              if _is_single_cell_item(it) {
+                tagged.push(_with_grid_row((grid_loc: grid_loc, row: r, cell: c), it))
+              } else {
+                tagged.push(_with_grid_row(none, it))
+              }
+            }
+          } else {
+            for it in row_items {
+              tagged.push(_with_grid_row(none, it))
+            }
+          }
+        }
+        [#std.grid(
+          columns: columns,
+          column-gutter: gutter,
+          row-gutter: row-gutter,
+          ..tagged,
+        )#metadata(grid_loc)<sculta-grid-end>]
+      }
+    }#_sculta_grid_depth.update(d => calc.max(0, d - 1))]
+  } else {
+    std.grid(
+      columns: columns,
+      column-gutter: gutter,
+      row-gutter: row-gutter,
+      ..items.map(it => _with_grid_row(none, it)),
+    )
+  }
 }
 
 #let stack(gap: 12pt, dir: ttb, id: none, ..children) = {
   _tag(id, "stack")
-  std.stack(dir: dir, spacing: gap, ..children.pos())
+  std.stack(dir: dir, spacing: gap, ..children.pos().map(it => _with_grid_row(none, it)))
 }
 
-#let card(title: none, density: "normal", height: auto, accent: none, variant: "panel", id: none, body) = {
-  context {
+#let card(title: none, density: "normal", height: auto, accent: none, variant: "panel", breakable: auto, id: none, body) = [#metadata("sculta-panel")<sculta-panel>#context {
     let cfg = _sculta_state.get()
     let defaults = _format_defaults(cfg.format)
     let is_brief = cfg.format == "letter" or cfg.format == "a4"
@@ -1022,18 +1182,21 @@
       _tone_pair(cfg, accent).fg
     }
     let title_col = if is_hero { cfg.hero_ink } else { cfg.ink }
+    let row_info = _sculta_grid_row.get().last()
     let inner_content = [
       #if title != none {
         text(size: calc.max(defaults.body + 1.5pt, cfg.min_font * 1.15), weight: "bold", fill: title_col, title)
         v(5pt)
       }
-      #if is_hero {
-        _hero_scope(cfg, body)
-      } else {
-        _normal_scope(cfg, body)
-      }
+      #_with_grid_row(none, {
+        if is_hero {
+          _hero_scope(cfg, body)
+        } else {
+          _normal_scope(cfg, body)
+        }
+      })
     ]
-    _accent_panel(
+    let render_panel = (h, tagged) => _accent_panel(
       id,
       "card",
       fill: fill_col,
@@ -1041,15 +1204,16 @@
       accent: ac,
       edge: if is_flat { "left" } else { "top" },
       strip: if is_flat { 3pt } else { 2.5pt },
-      height: height,
+      height: h,
       inset: pad,
+      breakable: if h != auto { false } else if breakable == auto { true } else { breakable },
+      tagged: tagged,
       inner_content,
     )
-  }
-}
+    _resolve_grid_panel(cfg, height, row_info, render_panel)
+  }]
 
-#let metric(value, label: "", delta: none, tone: "accent", variant: "panel", id: none) = {
-  context {
+#let metric(value, label: "", delta: none, tone: "accent", variant: "panel", height: auto, id: none) = [#metadata("sculta-panel")<sculta-panel>#context {
     let cfg = _sculta_state.get()
     let defaults = _format_defaults(cfg.format)
     let is_hero = variant == "hero"
@@ -1060,8 +1224,9 @@
     let val_col = if is_hero { cfg.hero_ink } else { pair.fg }
     let lbl_col = if is_hero { cfg.hero_muted } else { cfg.muted }
     let delta_tone = if is_hero { "hero" } else { tone }
-    let label_sz = calc.max(cfg.min_font, defaults.floor)
-    _accent_panel(
+    let label_sz = calc.max(defaults.body - 1.5pt, defaults.floor, cfg.min_font)
+    let row_info = _sculta_grid_row.get().last()
+    let render_panel = (h, tagged) => _accent_panel(
       id,
       "metric",
       fill: fill_col,
@@ -1069,8 +1234,10 @@
       accent: top_col,
       edge: "top",
       strip: 3pt,
+      height: h,
       inset: 12pt,
       breakable: false,
+      tagged: tagged,
     )[
       #std.stack(
         dir: ttb,
@@ -1080,8 +1247,8 @@
         ..if delta != none { (badge(delta, tone: delta_tone),) } else { () },
       )
     ]
-  }
-}
+    _resolve_grid_panel(cfg, height, row_info, render_panel)
+  }]
 
 #let callout(tone: "info", title: none, variant: "panel", id: none, body) = {
   context {
@@ -1106,11 +1273,13 @@
         text(weight: "bold", fill: title_col, title)
         v(4pt)
       }
-      #if is_hero {
-        _hero_scope(cfg, body)
-      } else {
-        _normal_scope(cfg, body)
-      }
+      #_with_grid_row(none, {
+        if is_hero {
+          _hero_scope(cfg, body)
+        } else {
+          _normal_scope(cfg, body)
+        }
+      })
     ]
   }
 }
@@ -1119,19 +1288,37 @@
   context {
     let cfg = _sculta_state.get()
     let defaults = _format_defaults(cfg.format)
+    let is_deck = cfg.format == "deck-16x9" or cfg.format == "deck-4x3"
     let label_sz = calc.max(cfg.min_font, defaults.floor)
+    let row_text_sz = if is_deck { calc.max(defaults.body - 1pt, label_sz) } else { label_sz }
+    let raw_vals = items.map(it => float(it.at("value", default: 0)))
+    let max_raw = if raw_vals.len() > 0 { calc.max(..raw_vals) } else { 0.0 }
+    let all_pct_range = raw_vals.len() > 0 and raw_vals.all(v => v >= 0.0 and v <= 100.0) and max_raw >= 10.0
+    let display_matches_pct = it => {
+      if "display" not in it { return false }
+      let m = str(it.display).trim().match(regex("^(\\d+(?:\\.\\d+)?)\\s*%"))
+      if m == none { return false }
+      calc.abs(float(m.captures.first()) - float(it.at("value", default: 0))) <= 0.5
+    }
+    let unit_pct_ok = unit == "%" and items.all(it => "display" not in it or display_matches_pct(it))
+    let all_pct_display = items.len() > 0 and items.all(display_matches_pct)
+    let is_pct_chart = all_pct_range and (unit_pct_ok or all_pct_display)
     let computed_max = if max-val != auto {
       float(max-val)
+    } else if is_pct_chart {
+      100.0
     } else if items.len() > 0 {
       calc.max(..items.map(it => float(it.at("value", default: 1))))
     } else {
       1.0
     }
     let denom = if computed_max > 0 { computed_max } else { 1.0 }
-    let bar_h = if cfg.format == "poster-a1" { 20pt } else if cfg.format == "deck-16x9" or cfg.format == "deck-4x3" { 13pt } else { 10pt }
+    let bar_h = if cfg.format == "poster-a1" { 20pt } else if is_deck { 15pt } else { 10pt }
+    let row_gap = if is_deck { 10pt } else { 8pt }
+    let panel_inset = if is_deck { 14pt } else { 12pt }
     block(
       width: 100%,
-      inset: 12pt,
+      inset: panel_inset,
       radius: 6pt,
       fill: cfg.surface,
       stroke: 0.75pt + cfg.border,
@@ -1143,7 +1330,7 @@
       }
       #std.stack(
         dir: ttb,
-        spacing: 8pt,
+        spacing: row_gap,
         ..items.map(it => {
           let lbl = it.at("label", default: "")
           let val = float(it.at("value", default: 0))
@@ -1155,11 +1342,11 @@
             columns: (32%, 1fr, auto),
             column-gutter: 10pt,
             align: horizon,
-            text(size: label_sz, fill: cfg.ink, lbl),
+            text(size: row_text_sz, fill: cfg.ink, lbl),
             block(width: 100%, height: bar_h, radius: 3pt, fill: cfg.surface_alt, clip: true)[
               #align(left, block(width: frac * 100%, height: bar_h, radius: 3pt, fill: bar_col))
             ],
-            text(size: label_sz, weight: "bold", fill: cfg.ink, disp),
+            text(size: row_text_sz, weight: "bold", fill: cfg.ink, disp),
           )
         }),
       )
@@ -1174,7 +1361,7 @@
     let defaults = _format_defaults(cfg.format)
     let label_sz = calc.max(cfg.min_font, defaults.floor)
     let is_landscape = cfg.format == "deck-16x9" or cfg.format == "deck-4x3"
-    let render_card = it => {
+    let render_card = (it, height: auto) => {
       let tone = it.at("tone", default: "accent")
       let pair = _tone_pair(cfg, tone)
       _accent_panel(
@@ -1185,6 +1372,7 @@
         accent: pair.fg,
         edge: "top",
         strip: 3pt,
+        height: height,
         inset: 10pt,
         breakable: false,
       )[
@@ -1222,22 +1410,46 @@
         ]
       }),
     )
-    block(width: 100%, inset: (y: 4pt))[
+    _with_grid_row(none, block(width: 100%, inset: (y: 4pt))[
       #_container_tag(id, "timeline")
       #if is_landscape and items.len() > 0 {
         layout(avail => {
           if avail.width >= items.len() * 135pt {
+            let gutter = 12pt
+            let col_w = (avail.width - gutter * (items.len() - 1)) / items.len()
+            let row_h = if col_w > 20pt and items.len() >= 2 {
+              calc.max(..items.map(it => measure(width: col_w, render_card(it)).height))
+            } else {
+              auto
+            }
             std.grid(
               columns: items.map(_ => 1fr),
-              column-gutter: 12pt,
-              ..items.map(render_card),
+              column-gutter: gutter,
+              ..items.map(it => render_card(it, height: row_h)),
             )
           } else if items.len() >= 3 and avail.width >= 270pt {
+            let gutter = 10pt
+            let col_w = (avail.width - gutter) / 2
+            let num_rows = calc.ceil(items.len() / 2)
+            let cards = ()
+            for r in range(num_rows) {
+              let start = r * 2
+              let stop = calc.min(start + 2, items.len())
+              let row_items = items.slice(start, stop)
+              let row_h = if row_items.len() >= 2 and col_w > 20pt {
+                calc.max(..row_items.map(it => measure(width: col_w, render_card(it)).height))
+              } else {
+                auto
+              }
+              for it in row_items {
+                cards.push(render_card(it, height: row_h))
+              }
+            }
             std.grid(
               columns: (1fr, 1fr),
-              column-gutter: 10pt,
+              column-gutter: gutter,
               row-gutter: 10pt,
-              ..items.map(render_card),
+              ..cards,
             )
           } else {
             render_vertical()
@@ -1246,17 +1458,57 @@
       } else {
         render_vertical()
       }
-    ]
+    ])
   }
 }
 
-#let comparison(left-title: "Before", right-title: "After", id: none, left, right) = {
+#let comparison(left-title: "Before", right-title: "After", equal-height: auto, id: none, left, right) = {
   _tag(id, "comparison")
-  cols(gutter: 16pt)[
-    #card(title: left-title, accent: "danger", left)
-  ][
-    #card(title: right-title, accent: "success", right)
-  ]
+  let cmp_body = context {
+    let cmp_loc = here()
+    let cfg = _sculta_state.get()
+    let is_brief = cfg.format == "letter" or cfg.format == "a4"
+    _with_grid_row(none, layout(avail => {
+      let gutter = 16pt
+      let finite_w = avail.width != float.inf * 1pt and avail.width > gutter + 40pt
+      let card_h = if equal-height != false and finite_w {
+        let col_w = (avail.width - gutter) / 2
+        let h1 = measure(width: col_w, card(title: left-title, accent: "danger", height: auto, breakable: true, left)).height
+        let h2 = measure(width: col_w, card(title: right-title, accent: "success", height: auto, breakable: true, right)).height
+        let max_h = calc.max(h1, h2)
+        let fits_page = if is_brief {
+          let ready = query(selector(<sculta-cmp-ready>).after(cmp_loc)).any(m => m.value == cmp_loc)
+          if ready {
+            let remaining_h = _remaining_page_height(cfg, avail.height)
+            max_h <= remaining_h - 4pt
+          } else {
+            false
+          }
+        } else {
+          max_h <= avail.height
+        }
+        if max_h > 0pt and fits_page { max_h } else { auto }
+      } else {
+        auto
+      }
+      let card_breakable = card_h == auto
+      let content = cols(gutter: gutter)[
+        #card(title: left-title, accent: "danger", height: card_h, breakable: card_breakable, left)
+      ][
+        #card(title: right-title, accent: "success", height: card_h, breakable: card_breakable, right)
+      ]
+      if is_brief and equal-height != false and finite_w {
+        [#metadata(cmp_loc)<sculta-cmp-ready>#content]
+      } else {
+        content
+      }
+    }))
+  }
+  if equal-height != false {
+    [#_sculta_grid_depth.update(d => d + 1)#cmp_body#_sculta_grid_depth.update(d => calc.max(0, d - 1))]
+  } else {
+    cmp_body
+  }
 }
 
 #let table-clean(columns: auto, headers: (), rows: (), align: auto, variant: "minimal", highlight-col: none, id: none) = {
@@ -1370,6 +1622,8 @@
       #figure(
         inner,
         caption: caption,
+        supplement: none,
+        numbering: none,
       )
     ]
   }

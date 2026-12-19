@@ -37,9 +37,9 @@ Themes (all WCAG AA `>= 4.5:1`): `slate-light`, `slate-dark`, `editorial-light`,
 - `#slide(kicker:, title:, subtitle:, footer: auto, page-num: true, id:)[body]` — owns exactly 1 physical page.
 - `#section-page(title:, subtitle:, kicker:, id:)`
 - `#cols(gutter: 18pt, widths: auto, id:)[left][right]` — ratios auto-convert to `fr` so gutters never clip.
-- `#grid(columns: 2, gutter: 14pt, row-gutter: 14pt)[...]` / `#stack(gap: 12pt)[...]`
+- `#grid(columns: 2, gutter: 14pt, row-gutter: 14pt, equal-height: auto)[...]` / `#stack(gap: 12pt)[...]`
 - `#card(title:, density: "normal"|"compact", height: auto, accent: none, variant: "panel"|"flat"|"hero", id:)[body]`
-- `#metric(value, label:, delta: none, tone: "accent", variant: "panel"|"hero", id:)`
+- `#metric(value, label:, delta: none, tone: "accent", variant: "panel"|"hero", height: auto, id:)`
 - `#badge(label, tone: "accent"|"success"|"warn"|"danger"|"neutral"|"hero", id:)`
 - `#bar-chart(items: ((label:, value:, display:, pct:, tone:),), title:, unit:, id:)`
 - `#timeline(items: ((date:, title:, detail:, tone:),), id:)`
@@ -48,8 +48,11 @@ Themes (all WCAG AA `>= 4.5:1`): `slate-light`, `slate-dark`, `editorial-light`,
 - `#comparison(left-title:, right-title:)[left][right]`
 - `#figure-ref(path, caption:, fit: "contain", width: 100%, height: auto, frame: false, id:)`
 
-## 4. Common Pitfalls
+## 4. Visual Craft & Common Pitfalls
 
+- Target 75–85% vertical slide fill: give `#cover-slide` 3 substantive `highlights` (value + 4–7 word label) or an `aside`, and anchor bottom-light slides with a full-width `#callout(variant: "hero")` or `#timeline`.
+- Prefer 1–2 restrained focal zones per slide over many small boxed fragments; percentage `#bar-chart`s auto-scale to `100%` when `max-val` is omitted (or pass `max-val: 100`).
+- Never override `par(leading)` below `0.65em` or `stack(gap)` below `6pt` on body text (triggers vertical font-box `COLLISION`); keep embedded SVGs wide enough that labels stay legible (`>= 240pt` on briefs, `>= 320pt` on decks).
 - In markup (`[...]`), write single `\$2.4M`; inside quoted strings (`"..."`, e.g., `#metric("$2.4M")` or table cells), write plain `"$2.4M"` with **no backslash** (never `"\\$2.4M"`).
 - On dark themes (`slate-dark`, `midnight-dark`), prefer dark-theme SVG/PNG variants (`*_dark.svg`) or wrap light assets with `frame: true`.
 - Never shrink text below the format floor to dodge `OVERFLOW`; tighten copy or split onto a new `#slide`.
