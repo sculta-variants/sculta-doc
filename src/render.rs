@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use sculta_core::meta::{
     BoundsMeta, ProducerMeta, ScultaMeta, SemanticAnchor, VersionMeta, sha256_hex,
 };
-use sculta_core::proof::{RgbaImage, compose_contact_sheet, encode_png};
+use sculta_core::proof::{RgbaImage, encode_png};
 use typst::foundations::{Datetime, Smart};
 use typst::utils::Scalar;
 use typst_layout::PagedDocument;
@@ -165,6 +165,14 @@ pub fn render_page_rgba(
     page_index: usize,
     max_size_px: u32,
 ) -> Result<RgbaImage, String> {
+    render_scaled_page(doc, page_index, max_size_px).map(|(image, _)| image)
+}
+
+fn render_scaled_page(
+    doc: &PagedDocument,
+    page_index: usize,
+    max_size_px: u32,
+) -> Result<(RgbaImage, f64), String> {
     let page = doc
         .pages()
         .get(page_index)
@@ -172,7 +180,8 @@ pub fn render_page_rgba(
     let w_pt = page.frame.width().to_pt().max(1.0);
     let h_pt = page.frame.height().to_pt().max(1.0);
     let max_dim = w_pt.max(h_pt);
-    let scale = (f64::from(max_size_px.max(64)) / max_dim).clamp(0.25, 8.0);
+    // Typst rasterizes using an f32 scale and rounds the image dimensions separately.
+    let scale = f64::from((f64::from(max_size_px.max(64)) / max_dim).clamp(0.25, 8.0) as f32);
 
     let pixmap = typst_render::render(
         page,
@@ -181,8 +190,9 @@ pub fn render_page_rgba(
             render_bleed: false,
         },
     );
-    RgbaImage::from_premultiplied_rgba(pixmap.width(), pixmap.height(), pixmap.data())
-        .map_err(|e| e.to_string())
+    let image = RgbaImage::from_premultiplied_rgba(pixmap.width(), pixmap.height(), pixmap.data())
+        .map_err(|e| e.to_string())?;
+    Ok((image, scale))
 }
 
 /// Renders either a single-page PNG or a multi-page contact-sheet PNG proof.
@@ -191,14 +201,38 @@ pub fn render_png_proof(
     selection: &PageSelection,
     max_size_px: u32,
 ) -> Result<Vec<u8>, String> {
+    let proof = render_proof_image(doc, selection, max_size_px)?;
+    encode_png(&proof.image).map_err(|e| e.to_string())
+}
+
+struct SheetPage {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    scale: f64,
+}
+
+struct PngProof {
+    image: RgbaImage,
+    sheet_pages: Option<BTreeMap<usize, SheetPage>>,
+}
+
+fn render_proof_image(
+    doc: &PagedDocument,
+    selection: &PageSelection,
+    max_size_px: u32,
+) -> Result<PngProof, String> {
     let indices = resolve_indices(selection, doc.pages().len());
     if indices.is_empty() {
         return Err(String::from("cannot render PNG proof for 0-page document"));
     }
 
     if indices.len() == 1 && !matches!(selection, PageSelection::Grid) {
-        let img = render_page_rgba(doc, indices[0], max_size_px)?;
-        return encode_png(&img).map_err(|e| e.to_string());
+        return Ok(PngProof {
+            image: render_page_rgba(doc, indices[0], max_size_px)?,
+            sheet_pages: None,
+        });
     }
 
     let cols = if indices.len() <= 1 {
@@ -208,14 +242,93 @@ pub fn render_png_proof(
     } else {
         3
     };
-    let cell_px = (max_size_px / u32::try_from(cols).unwrap_or(2)).clamp(220, 900);
-    let mut frames = Vec::with_capacity(indices.len());
-    for idx in indices {
-        frames.push(render_page_rgba(doc, idx, cell_px)?);
+    let cell_px = (max_size_px / cols as u32).clamp(220, 900);
+    let frames = indices
+        .iter()
+        .map(|&idx| render_scaled_page(doc, idx, cell_px))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // The shared compositor returns only pixels. Keep its layout here with the page placements
+    // so that the same offsets drive the pixel copies and the sidecar.
+    const PAD: u32 = 16;
+    let cell_w = frames
+        .iter()
+        .map(|(frame, _)| frame.width)
+        .max()
+        .unwrap_or(0);
+    let cell_h = frames
+        .iter()
+        .map(|(frame, _)| frame.height)
+        .max()
+        .unwrap_or(0);
+    let rows = u32::try_from(frames.len().div_ceil(cols)).map_err(|_| "too many grid rows")?;
+    let sheet_extent = |count: u32, cell: u32| {
+        cell.checked_add(PAD)
+            .and_then(|stride| stride.checked_mul(count))
+            .and_then(|extent| extent.checked_add(PAD))
+            .ok_or("contact sheet dimensions overflow")
+    };
+    let width = sheet_extent(cols as u32, cell_w)?;
+    let height = sheet_extent(rows, cell_h)?;
+    let mut image =
+        RgbaImage::new_solid(width, height, [241, 245, 249, 255]).map_err(|e| e.to_string())?;
+
+    let mut sheet_pages = BTreeMap::new();
+    for (slot, (idx, (frame, scale))) in indices.into_iter().zip(frames).enumerate() {
+        let col = (slot % cols) as u32;
+        let row = (slot / cols) as u32;
+        let placement = SheetPage {
+            x: PAD + col * (cell_w + PAD) + (cell_w - frame.width) / 2,
+            y: PAD + row * (cell_h + PAD) + (cell_h - frame.height) / 2,
+            width: frame.width,
+            height: frame.height,
+            scale,
+        };
+        blit_sheet_page(&mut image, &frame, &placement);
+        // A page can be selected more than once, but its anchor key can only name one tile.
+        sheet_pages.entry(idx + 1).or_insert(placement);
     }
-    let sheet = compose_contact_sheet(&frames, cols, 16, [241, 245, 249, 255])
-        .map_err(|e| e.to_string())?;
-    encode_png(&sheet).map_err(|e| e.to_string())
+    Ok(PngProof {
+        image,
+        sheet_pages: Some(sheet_pages),
+    })
+}
+
+fn blit_sheet_page(sheet: &mut RgbaImage, frame: &RgbaImage, page: &SheetPage) {
+    const BORDER: [u8; 4] = [203, 213, 225, 255];
+    let start = page.x as usize * 4;
+    let stride = page.width as usize * 4;
+    let rows = sheet.pixels.chunks_exact_mut(sheet.width as usize * 4);
+    for (y, (dst, src)) in rows
+        .skip(page.y as usize)
+        .zip(frame.pixels.chunks_exact(stride))
+        .enumerate()
+    {
+        let dst = &mut dst[start..start + stride];
+        if y == 0 || y + 1 == page.height as usize {
+            dst.as_chunks_mut::<4>().0.fill(BORDER);
+        } else {
+            dst.copy_from_slice(src);
+            dst[..4].copy_from_slice(&BORDER);
+            dst[stride - 4..].copy_from_slice(&BORDER);
+        }
+    }
+}
+
+enum SidecarGeometry<'a> {
+    PagePoints(Option<[u32; 2]>),
+    ContactSheet {
+        size: [u32; 2],
+        pages: &'a BTreeMap<usize, SheetPage>,
+    },
+}
+
+fn anchor_from_bbox([x0, y0, x1, y1]: [f64; 4]) -> SemanticAnchor {
+    SemanticAnchor {
+        bbox: [x0, y0, x1, y1],
+        center: Some([(x0 + x1) / 2.0, (y0 + y1) / 2.0]),
+        ports: BTreeMap::new(),
+    }
 }
 
 fn build_sidecar_meta(
@@ -224,46 +337,80 @@ fn build_sidecar_meta(
     prov: &ExportProvenance<'_>,
     artifact_path: &Path,
     format: &str,
-    intrinsic_px: Option<[u32; 2]>,
+    geometry: SidecarGeometry<'_>,
 ) -> ScultaMeta {
-    let first = doc.pages().first();
-    let bounds = first.map(|page| BoundsMeta {
-        width: page.frame.width().to_pt(),
-        height: page.frame.height().to_pt(),
-        intrinsic_px,
-    });
+    let (units, bounds, sheet_pages) = match geometry {
+        SidecarGeometry::PagePoints(intrinsic_px) => (
+            "pt",
+            doc.pages().first().map(|page| BoundsMeta {
+                width: page.frame.width().to_pt(),
+                height: page.frame.height().to_pt(),
+                intrinsic_px,
+            }),
+            None,
+        ),
+        SidecarGeometry::ContactSheet { size, pages } => (
+            "px",
+            Some(BoundsMeta {
+                width: f64::from(size[0]),
+                height: f64::from(size[1]),
+                intrinsic_px: Some(size),
+            }),
+            Some(pages),
+        ),
+    };
 
     let mut semantic_anchors = BTreeMap::new();
     for (idx, page) in doc.pages().iter().enumerate() {
-        let w = page.frame.width().to_pt();
-        let h = page.frame.height().to_pt();
-        semantic_anchors.insert(
-            format!("page_{}", idx + 1),
-            SemanticAnchor {
-                bbox: [0.0, 0.0, w, h],
-                center: Some([w / 2.0, h / 2.0]),
-                ports: BTreeMap::new(),
-            },
-        );
+        let bbox = if let Some(pages) = sheet_pages {
+            let Some(tile) = pages.get(&(idx + 1)) else {
+                continue;
+            };
+            [
+                f64::from(tile.x),
+                f64::from(tile.y),
+                f64::from(tile.x + tile.width),
+                f64::from(tile.y + tile.height),
+            ]
+        } else {
+            [
+                0.0,
+                0.0,
+                page.frame.width().to_pt(),
+                page.frame.height().to_pt(),
+            ]
+        };
+        semantic_anchors.insert(format!("page_{}", idx + 1), anchor_from_bbox(bbox));
     }
 
     for page in &extracted.pages {
+        let tile = if let Some(pages) = sheet_pages {
+            let Some(tile) = pages.get(&(page.page as usize)) else {
+                continue;
+            };
+            Some(tile)
+        } else {
+            None
+        };
         for container in &page.containers {
-            let cx = (container.bbox.x0 + container.bbox.x1) / 2.0;
-            let cy = (container.bbox.y0 + container.bbox.y1) / 2.0;
-            semantic_anchors.insert(
-                container.id.clone(),
-                SemanticAnchor {
-                    bbox: [
-                        container.bbox.x0,
-                        container.bbox.y0,
-                        container.bbox.x1,
-                        container.bbox.y1,
-                    ],
-                    center: Some([cx, cy]),
-                    ports: BTreeMap::new(),
-                },
-            );
+            let mut bbox = [
+                container.bbox.x0,
+                container.bbox.y0,
+                container.bbox.x1,
+                container.bbox.y1,
+            ];
+            if let Some(tile) = tile {
+                let [x0, y0, x1, y1] = bbox;
+                let x = f64::from(tile.x);
+                let y = f64::from(tile.y);
+                bbox = [
+                    x + x0 * tile.scale,
+                    y + y0 * tile.scale,
+                    x + x1 * tile.scale,
+                    y + y1 * tile.scale,
+                ];
+            }
+            semantic_anchors.insert(container.id.clone(), anchor_from_bbox(bbox));
         }
     }
 
@@ -318,7 +465,7 @@ fn build_sidecar_meta(
         },
         artifact_path: artifact_name,
         format: String::from(format),
-        units: String::from("pt"),
+        units: String::from(units),
         bounds,
         semantic_anchors,
         palette_tokens,
@@ -340,20 +487,13 @@ fn maybe_write_sidecar(
     ctx: &SidecarContext<'_>,
     out_path: &Path,
     format: &str,
-    intrinsic_px: Option<[u32; 2]>,
+    geometry: SidecarGeometry<'_>,
     written_paths: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     if !ctx.emit_meta {
         return Ok(());
     }
-    let meta = build_sidecar_meta(
-        ctx.doc,
-        ctx.extracted,
-        ctx.prov,
-        out_path,
-        format,
-        intrinsic_px,
-    );
+    let meta = build_sidecar_meta(ctx.doc, ctx.extracted, ctx.prov, out_path, format, geometry);
     let sidecar = ScultaMeta::write_for_artifact(out_path, &meta).map_err(|e| e.to_string())?;
     written_paths.push(sidecar);
     Ok(())
@@ -440,7 +580,13 @@ pub fn write_export_with_provenance(
             fs::write(out_path, bytes)
                 .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
             written_paths.push(out_path.to_path_buf());
-            maybe_write_sidecar(&ctx, out_path, "pdf", None, &mut written_paths)?;
+            maybe_write_sidecar(
+                &ctx,
+                out_path,
+                "pdf",
+                SidecarGeometry::PagePoints(None),
+                &mut written_paths,
+            )?;
         }
         "svg" => {
             let indices = resolve_indices(&selection, doc.pages().len());
@@ -456,7 +602,13 @@ pub fn write_export_with_provenance(
                     fs::write(&target, svg)
                         .map_err(|e| format!("failed to write `{}`: {e}", target.display()))?;
                     written_paths.push(target.clone());
-                    maybe_write_sidecar(&ctx, &target, "svg", None, &mut written_paths)?;
+                    maybe_write_sidecar(
+                        &ctx,
+                        &target,
+                        "svg",
+                        SidecarGeometry::PagePoints(None),
+                        &mut written_paths,
+                    )?;
                 }
             } else {
                 ensure_parent_dir(out_path)?;
@@ -464,7 +616,13 @@ pub fn write_export_with_provenance(
                 fs::write(out_path, svg)
                     .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
                 written_paths.push(out_path.to_path_buf());
-                maybe_write_sidecar(&ctx, out_path, "svg", None, &mut written_paths)?;
+                maybe_write_sidecar(
+                    &ctx,
+                    out_path,
+                    "svg",
+                    SidecarGeometry::PagePoints(None),
+                    &mut written_paths,
+                )?;
             }
         }
         "png" => {
@@ -486,20 +644,24 @@ pub fn write_export_with_provenance(
                         &ctx,
                         &target,
                         "png",
-                        Some([img.width, img.height]),
+                        SidecarGeometry::PagePoints(Some([img.width, img.height])),
                         &mut written_paths,
                     )?;
                 }
             } else {
                 ensure_parent_dir(out_path)?;
-                let png_bytes = render_png_proof(doc, &selection, size)?;
-                let decoded = sculta_core::proof::decode_png(&png_bytes).ok();
-                let intrinsic_px = decoded.map(|i| [i.width, i.height]);
+                let proof = render_proof_image(doc, &selection, size)?;
+                let png_bytes = encode_png(&proof.image).map_err(|e| e.to_string())?;
+                let size = [proof.image.width, proof.image.height];
+                let geometry = match &proof.sheet_pages {
+                    Some(pages) => SidecarGeometry::ContactSheet { size, pages },
+                    None => SidecarGeometry::PagePoints(Some(size)),
+                };
                 fs::write(out_path, &png_bytes)
                     .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
                 written_paths.push(out_path.to_path_buf());
                 inline_png = Some(png_bytes);
-                maybe_write_sidecar(&ctx, out_path, "png", intrinsic_px, &mut written_paths)?;
+                maybe_write_sidecar(&ctx, out_path, "png", geometry, &mut written_paths)?;
             }
         }
         other => {

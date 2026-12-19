@@ -240,7 +240,7 @@ impl McpBackend for ScultaDocMcp {
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
 
-                match self.session.export(ExportRequest {
+                match self.session.export_current(ExportRequest {
                     paths,
                     pages,
                     size,
@@ -250,7 +250,7 @@ impl McpBackend for ScultaDocMcp {
                         serde_json::to_string(&outcome.json).unwrap_or_default(),
                         outcome.inline_pngs,
                     ),
-                    Err(err) => ToolCallResult::err(err),
+                    Err(err) => ToolCallResult::err(err.json.to_string()),
                 }
             }
             other => ToolCallResult::err(format!("unknown tool `{other}`")),

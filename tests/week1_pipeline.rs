@@ -258,3 +258,72 @@ fn cli_binary_enforces_standardized_exit_codes() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_eval_expected_pages_checks_the_whole_document_before_export() {
+    let tmp =
+        std::env::temp_dir().join(format!("sculta_doc_expected_pages_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let source = tmp.join("deck.typ");
+    std::fs::write(&source, SAMPLE_DECK).unwrap();
+    let pdf = tmp.join("deck.pdf");
+    let png = tmp.join("deck.png");
+    let pdf_arg = pdf.to_str().unwrap();
+    let png_arg = png.to_str().unwrap();
+    let eval = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sculta-doc"))
+            .arg("eval")
+            .arg(&source)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let default = eval(&[]);
+    assert_eq!(default.status.code(), Some(0), "{default:?}");
+
+    let invalid = eval(&["--expected-pages", "0"]);
+    assert_eq!(invalid.status.code(), Some(2), "{invalid:?}");
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("--expected-pages"));
+
+    let extra = eval(&[
+        "--expected-pages",
+        "1",
+        "--pages",
+        "1",
+        "--out",
+        pdf_arg,
+        "--out",
+        png_arg,
+    ]);
+    assert_eq!(extra.status.code(), Some(3), "{extra:?}");
+    let report: serde_json::Value = serde_json::from_slice(&extra.stderr).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["strict_failed"], true);
+    assert_eq!(report["summary"]["errors"], 1);
+    let error = &report["errors"][0];
+    assert_eq!(error["code"], "PAGE_COUNT_MISMATCH");
+    assert_eq!(error["location"]["page"], 2);
+    assert_eq!(error["measured"], 2);
+    assert_eq!(error["limit"], 1);
+    for artifact in [&pdf, &png] {
+        assert!(!artifact.exists());
+        assert!(!sidecar_path_for(artifact).exists());
+    }
+
+    let short = eval(&["--expected-pages", "3", "--no-strict", "--no-lint"]);
+    assert_eq!(short.status.code(), Some(3), "{short:?}");
+    let report: serde_json::Value = serde_json::from_slice(&short.stderr).unwrap();
+    let error = &report["errors"][0];
+    assert_eq!(error["code"], "PAGE_COUNT_MISMATCH");
+    assert!(error.get("location").is_none());
+    assert_eq!(error["measured"], 2);
+    assert_eq!(error["limit"], 3);
+
+    let matching = eval(&["--expected-pages", "2", "--pages", "1", "--out", pdf_arg]);
+    assert_eq!(matching.status.code(), Some(0), "{matching:?}");
+    assert!(pdf.exists());
+    assert!(sidecar_path_for(&pdf).exists());
+
+    std::fs::remove_dir_all(&tmp).unwrap();
+}

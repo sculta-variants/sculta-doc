@@ -5,13 +5,33 @@
 ## CLI Subcommands
 
 ```bash
-sculta-doc eval <file|-> [--root <dir>] [--date YYYY-MM-DD] [--lock <path>] [--no-strict] [--no-lint] [--out <path>...] [--pages <spec>] [--size <px>] [--json]
+sculta-doc eval <file|-> [--root <dir>] [--date YYYY-MM-DD] [--lock <path>] [--no-strict] [--no-lint] [--expected-pages <n>] [--out <path> [--out <path> ...]] [--pages <spec>] [--size <px>] [--json]
 sculta-doc inspect [file|-] [--root <dir>] [--date YYYY-MM-DD] [--lock <path>] [--lint] [--page <n>] [--target <id>] [--topic <name>] [--json]
-sculta-doc export <file|-> --out <path>... [--root <dir>] [--date YYYY-MM-DD] [--lock <path>] [--pages <spec>] [--size <px>] [--no-meta]
+sculta-doc export <file|-> --out <path> [--out <path> ...] [--root <dir>] [--date YYYY-MM-DD] [--lock <path>] [--pages <spec>] [--size <px>] [--no-meta]
 sculta-doc finalize <file> [--root <dir>] [--version <ver>] [--date YYYY-MM-DD] [--lock <path>] [--json]
 sculta-doc mcp [--stdio] [--root <dir>]   # or SCULTA_DOC_ROOT=<dir>
 sculta-doc bench <suite.json> [--out <report.json>]
 ```
+
+Repeat `--out` for each output. For example, export a PDF and a PNG contact sheet
+in one command.
+
+```bash
+sculta-doc export deck.typ --out deck.pdf --out deck.png --pages grid
+```
+
+For a fixed-length deck, `sculta-doc eval deck.typ --expected-pages 3 --out deck.pdf`
+requires exactly three compiled pages. A mismatch reports `PAGE_COUNT_MISMATCH`
+and exits `3` before writing any artifacts.
+
+Strict lint checks that each `slide` or `section-page` occupies one physical page.
+Ordinary Typst content outside those scopes can flow across pages. CLI and MCP
+`export` validate the document against its current inputs before writing. For an
+intentional draft proof, use `eval --no-strict --out proof.png` on the CLI or
+`eval` with `strict: false` and `out` over MCP.
+
+See [lessons from the lab-update deck](docs/lab-update-trial.md) for an example of
+using strict lint, checking the expected page count, and reviewing the exports.
 
 ## Legacy Document Onboarding
 

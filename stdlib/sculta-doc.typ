@@ -145,15 +145,33 @@
   body
 }
 
-#let slide(title: none, kicker: none, id: none, body) = {
-  pagebreak(weak: true)
-  context {
-    let cfg = _sculta_state.get()
+// Anchor the slide start with a zero-size non-floating placement so empty slides
+// claim a page. Close with bare metadata (TagElem only) so trailing weak pagebreaks
+// collapse naturally instead of forcing a blank page, and track deferred footnotes
+// and floats via their Typst frame parents.
+#let _slide-scope(role, id, body) = context {
+  let scope = here()
+  place(
+    top + left,
+    float: false,
+    scope: "column",
     metadata((
       sculta_slide: true,
-      role: "slide",
+      sculta_slide_scope: scope,
+      role: role,
       sculta_id: if id != none { id } else { "" },
-    ))
+    )),
+  )
+  show footnote: it => metadata((sculta_slide_note: scope, note: it.location())) + it
+  show place.where(float: true): it => metadata((sculta_slide_float: scope, float: it.location())) + it
+  body
+  metadata((sculta_slide_end: scope))
+}
+
+#let slide(title: none, kicker: none, id: none, body) = {
+  pagebreak(weak: true)
+  _slide-scope("slide", id, context {
+    let cfg = _sculta_state.get()
     if kicker != none {
       text(size: 11pt, weight: "bold", fill: cfg.accent, tracking: 0.08em, upper(kicker))
       v(2pt)
@@ -165,18 +183,13 @@
       v(12pt)
     }
     body
-  }
+  })
 }
 
 #let section-page(title: "", subtitle: none, id: none) = {
   pagebreak(weak: true)
-  context {
+  _slide-scope("section-page", id, context {
     let cfg = _sculta_state.get()
-    metadata((
-      sculta_slide: true,
-      role: "section-page",
-      sculta_id: if id != none { id } else { "" },
-    ))
     align(horizon + left)[
       #box(
         inset: (left: 16pt),
@@ -189,7 +202,7 @@
         }
       ]
     ]
-  }
+  })
 }
 
 #let cols(gutter: 18pt, widths: auto, id: none, ..children) = {
@@ -325,6 +338,8 @@
 }
 
 #let figure-ref(path, caption: none, fit: "contain", width: 100%, id: none) = {
+  // Include the caption's descenders in the tagged block's layout bounds.
+  show figure.caption: set text(bottom-edge: "bounds")
   block(width: 100%, inset: (y: 4pt))[
     #_container_tag(id, "figure-ref", asset-path: path)
     #figure(

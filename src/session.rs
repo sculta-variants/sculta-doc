@@ -1,6 +1,7 @@
 //! Stateful CoW document session backing both CLI commands and MCP tools.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use sculta_core::lint::{Diagnostic, DiagnosticCode, LintReport, Location, Severity};
@@ -136,6 +137,15 @@ pub struct ExportOutcome {
     pub inline_pngs: Vec<Vec<u8>>,
 }
 
+/// Failed standalone export with its process classification and diagnostic envelope.
+#[derive(Debug)]
+pub struct ExportError {
+    /// Process/exit classification for compilation, lint, or output failure.
+    pub exit_code: ExitCode,
+    /// Compact JSON diagnostic envelope shared by CLI and MCP.
+    pub json: Value,
+}
+
 #[derive(Debug, Clone)]
 struct CompiledCache {
     source: String,
@@ -153,8 +163,28 @@ struct CompiledCache {
     accessed_assets: BTreeMap<String, String>,
 }
 
+impl CompiledCache {
+    fn lint(&self, lock_file: &VersionLockFile, strict: bool) -> LintReport {
+        let context = LintContext {
+            root_dir: self.root_dir.as_deref(),
+            source_sha256: &self.source_sha256,
+            assets_sha256: self.assets_sha256.as_deref(),
+            lock_file: Some(lock_file),
+        };
+        lint_document_with_context(
+            &self.document,
+            &self.extracted,
+            &self.warnings,
+            strict,
+            self.elapsed_ms,
+            &context,
+        )
+    }
+}
+
 enum EvalInternalError {
     Compile(Vec<String>),
+    PageCountMismatch { expected: usize, actual: usize },
     StrictLint(Box<LintReport>),
 }
 
@@ -308,6 +338,15 @@ impl DocSession {
     /// Evaluates Typst source against CoW state, runs Frame-tree deterministic lints,
     /// and optionally writes requested outputs.
     pub fn eval(&mut self, req: EvalRequest) -> EvalOutcome {
+        self.eval_with_expected_pages(req, None)
+    }
+
+    /// Evaluates Typst source with the optional CLI assertion on the total compiled page count.
+    pub fn eval_with_expected_pages(
+        &mut self,
+        req: EvalRequest,
+        expected_pages: Option<NonZeroU32>,
+    ) -> EvalOutcome {
         let mut compiled_slot: Option<CompiledCache> = None;
         let mut report_slot: Option<LintReport> = None;
         let lock_cache_snapshot = self.lock_cache.clone();
@@ -329,22 +368,16 @@ impl DocSession {
             let cache_entry =
                 Self::compile_and_extract(state, &lock_file).map_err(EvalInternalError::Compile)?;
 
-            let lint_ctx = LintContext {
-                root_dir: state.root_dir.as_deref(),
-                source_sha256: &cache_entry.source_sha256,
-                assets_sha256: cache_entry.assets_sha256.as_deref(),
-                lock_file: Some(&lock_file),
-            };
+            if let Some(expected) = expected_pages {
+                let expected = expected.get() as usize;
+                let actual = cache_entry.document.pages().len();
+                if actual != expected {
+                    return Err(EvalInternalError::PageCountMismatch { expected, actual });
+                }
+            }
 
             let report = if req.lint {
-                lint_document_with_context(
-                    &cache_entry.document,
-                    &cache_entry.extracted,
-                    &cache_entry.warnings,
-                    req.strict,
-                    cache_entry.elapsed_ms,
-                    &lint_ctx,
-                )
+                cache_entry.lint(&lock_file, req.strict)
             } else {
                 LintReport::clean(TOOL_NAME)
             };
@@ -401,11 +434,7 @@ impl DocSession {
                             self.cache = Some(cache_entry);
                             return EvalOutcome {
                                 exit_code: ExitCode::CliIoError,
-                                json: json!({
-                                    "ok": false,
-                                    "tool": TOOL_NAME,
-                                    "error": err,
-                                }),
+                                json: export_io_error_json(err),
                                 written_paths,
                                 inline_pngs,
                             };
@@ -434,15 +463,35 @@ impl DocSession {
             }
             Err(EvalInternalError::Compile(errors)) => EvalOutcome {
                 exit_code: ExitCode::EvalError,
-                json: json!({
-                    "ok": false,
-                    "strict_failed": req.strict,
-                    "tool": TOOL_NAME,
-                    "errors": errors,
-                }),
+                json: compile_error_json(errors, req.strict),
                 written_paths: Vec::new(),
                 inline_pngs: Vec::new(),
             },
+            Err(EvalInternalError::PageCountMismatch { expected, actual }) => {
+                let mut diagnostic = json!({
+                    "code": "PAGE_COUNT_MISMATCH",
+                    "severity": "error",
+                    "message": format!("Expected {expected} pages, but compiled {actual}."),
+                    "measured": actual,
+                    "limit": expected,
+                });
+                if actual > expected {
+                    diagnostic["location"] = json!({ "page": expected + 1 });
+                }
+                EvalOutcome {
+                    exit_code: ExitCode::StrictLintFailure,
+                    json: json!({
+                        "ok": false,
+                        "strict_failed": req.strict,
+                        "tool": TOOL_NAME,
+                        "summary": { "errors": 1, "warnings": 0 },
+                        "errors": [diagnostic],
+                        "warnings": [],
+                    }),
+                    written_paths: Vec::new(),
+                    inline_pngs: Vec::new(),
+                }
+            }
             Err(EvalInternalError::StrictLint(report)) => EvalOutcome {
                 exit_code: ExitCode::StrictLintFailure,
                 json: report.to_compact_json(),
@@ -850,14 +899,49 @@ impl DocSession {
 
     /// Exports the current clean document to `.pdf`, `.svg`, or `.png` + `.sculta-meta.json`.
     pub fn export(&mut self, req: ExportRequest) -> Result<ExportOutcome, String> {
+        self.export_current(req).map_err(|err| err.json.to_string())
+    }
+
+    pub(crate) fn export_current(&self, req: ExportRequest) -> Result<ExportOutcome, ExportError> {
+        self.export_source(self.tx.state(), req)
+    }
+
+    /// Compiles and strictly validates a fresh snapshot before writing any artifacts.
+    pub fn export_source(
+        &self,
+        state: &DocState,
+        req: ExportRequest,
+    ) -> Result<ExportOutcome, ExportError> {
         if req.paths.is_empty() {
-            return Err(String::from("at least one export path must be provided"));
+            return Err(ExportError {
+                exit_code: ExitCode::CliIoError,
+                json: export_io_error_json(String::from(
+                    "at least one export path must be provided",
+                )),
+            });
         }
 
-        let state_snapshot = self.tx.state().clone();
-        let lock_path = Self::effective_lock_path(&state_snapshot);
-        let lock_file = Self::load_lock_file(lock_path.as_deref(), &self.lock_cache)?;
-        let cache = self.ensure_compiled_with_lock(&lock_file)?.clone();
+        // Includes and assets can change while the working source stays the same.
+        let lock_path = Self::effective_lock_path(state);
+        let lock_file =
+            Self::load_lock_file(lock_path.as_deref(), &self.lock_cache).map_err(|err| {
+                ExportError {
+                    exit_code: ExitCode::EvalError,
+                    json: compile_error_json(vec![err], true),
+                }
+            })?;
+        let cache = Self::compile_and_extract(state, &lock_file).map_err(|errors| ExportError {
+            exit_code: ExitCode::EvalError,
+            json: compile_error_json(errors, true),
+        })?;
+        let report = cache.lint(&lock_file, true);
+        if report.has_errors() {
+            return Err(ExportError {
+                exit_code: ExitCode::StrictLintFailure,
+                json: report.to_compact_json(),
+            });
+        }
+
         let prov = ExportProvenance {
             source_sha256: &cache.source_sha256,
             resolved_date: &cache.resolved_date,
@@ -877,7 +961,11 @@ impl DocSession {
                 req.pages.as_deref(),
                 req.size,
                 req.emit_meta,
-            )?;
+            )
+            .map_err(|err| ExportError {
+                exit_code: ExitCode::CliIoError,
+                json: export_io_error_json(err),
+            })?;
             written_paths.extend(artifact.written_paths);
             if let Some(png) = artifact.inline_png {
                 inline_pngs.push(png);
@@ -931,6 +1019,23 @@ impl DocSession {
             .as_ref()
             .ok_or_else(|| String::from("compiled document cache unavailable"))
     }
+}
+
+fn compile_error_json(errors: Vec<String>, strict: bool) -> Value {
+    json!({
+        "ok": false,
+        "strict_failed": strict,
+        "tool": TOOL_NAME,
+        "errors": errors,
+    })
+}
+
+fn export_io_error_json(err: String) -> Value {
+    json!({
+        "ok": false,
+        "tool": TOOL_NAME,
+        "error": err,
+    })
 }
 
 fn inspect_asset_sidecar(root_dir: Option<&Path>, rel_path: Option<&str>) -> Option<Value> {

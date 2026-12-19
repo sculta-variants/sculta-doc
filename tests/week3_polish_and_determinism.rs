@@ -11,11 +11,12 @@ use sculta_core::meta::{
     BoundsMeta, ProducerMeta, SCHEMA_VERSION, ScultaMeta, SemanticAnchor, VersionLockFile,
     lock_path_for, sha256_hex, sidecar_path_for,
 };
-use sculta_core::proof::{RgbaImage, decode_png, encode_png};
+use sculta_core::proof::{RgbaImage, compose_contact_sheet, decode_png, encode_png};
 use sculta_doc::SCHEMA_TOKEN_BUDGET;
 use sculta_doc::mcp::ScultaDocMcp;
+use sculta_doc::render::{render_page_rgba, write_export};
 use sculta_doc::session::{DocSession, EvalRequest, InspectRequest};
-use sculta_doc::world::embedded_font_families;
+use sculta_doc::world::{compile_source, embedded_font_families};
 use serde_json::json;
 
 fn write_solid_png(path: &std::path::Path, width: u32, height: u32, rgba: [u8; 4]) {
@@ -879,6 +880,140 @@ fn six_slide_contact_sheet_grid_and_mcp_schema_token_audit() {
     // 3 columns x 2 rows of 16:9 slides -> clearly landscape and well-populated.
     assert!(img.width > img.height, "{}x{}", img.width, img.height);
     assert!(img.width >= 900);
+    let meta = ScultaMeta::read_from_path(&sidecar_path_for(&grid_png)).expect("read grid meta");
+    assert_eq!(
+        meta.semantic_anchors["page_4"].bbox,
+        [16.0, 257.0, 416.0, 482.0]
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn portrait_contact_sheet_sidecar_matches_rendered_page_and_container_pixels() {
+    let source = r##"
+#set page(width: 612pt, height: 792pt, margin: 50pt)
+#block(width: 250pt, height: 130pt, fill: rgb("#cd3122"))[
+  #metadata((sculta_container: true, sculta_id: "red", role: "card"))
+]
+#set page(width: 450pt, height: 900pt, margin: 80pt)
+#v(100pt)
+#block(width: 125pt, height: 90pt, fill: rgb("#2265be"))[
+  #metadata((sculta_container: true, sculta_id: "blue", role: "card"))
+]
+"##;
+    let doc = compile_source(source, None)
+        .expect("compile two portrait pages")
+        .document;
+    assert_eq!(doc.pages().len(), 2);
+    let dir = std::env::temp_dir().join(format!("sculta_doc_portrait_grid_{}", std::process::id()));
+    let path = dir.join("portrait-grid.png");
+    let export = write_export(&doc, None, source, &path, Some("grid"), 1200, true)
+        .expect("export portrait grid");
+    let image = decode_png(&export.inline_png.expect("inline grid")).expect("decode grid");
+    let meta = ScultaMeta::read_from_path(&sidecar_path_for(&path)).expect("read grid sidecar");
+
+    let pages = [
+        render_page_rgba(&doc, 0, 600).expect("render first page"),
+        render_page_rgba(&doc, 1, 600).expect("render second page"),
+    ];
+    let original = compose_contact_sheet(&pages, 2, 16, [241, 245, 249, 255])
+        .expect("compose shared contact sheet");
+    assert!(
+        image == original,
+        "grid composition differs from the shared compositor"
+    );
+    assert_eq!([image.width, image.height], [976, 632]);
+    assert_eq!(meta.schema_version, SCHEMA_VERSION);
+    assert_eq!(meta.units, "px");
+    assert_eq!(
+        meta.bounds.expect("sheet bounds"),
+        BoundsMeta {
+            width: 976.0,
+            height: 632.0,
+            intrinsic_px: Some([976, 632]),
+        }
+    );
+    let anchors = meta.semantic_anchors;
+    assert_eq!(anchors["page_1"].bbox, [16.0, 16.0, 480.0, 616.0]);
+    assert_eq!(anchors["page_2"].bbox, [578.0, 16.0, 878.0, 616.0]);
+    assert_eq!(anchors["page_2"].center, Some([728.0, 316.0]));
+
+    // The tagged blocks are solid colors, so their pixel extents can be found in the PNG.
+    for (id, color) in [("red", [205, 49, 34, 255]), ("blue", [34, 101, 190, 255])] {
+        let mut extent = [image.width, image.height, 0, 0];
+        for (index, pixel) in image.pixels.as_chunks::<4>().0.iter().enumerate() {
+            if *pixel == color {
+                let x = index as u32 % image.width;
+                let y = index as u32 / image.width;
+                extent = [
+                    extent[0].min(x),
+                    extent[1].min(y),
+                    extent[2].max(x + 1),
+                    extent[3].max(y + 1),
+                ];
+            }
+        }
+        assert!(
+            extent[0] < extent[2] && extent[1] < extent[3],
+            "{id} block missing from PNG"
+        );
+        let anchor = &anchors[id];
+        for (actual, expected) in anchor.bbox.into_iter().zip(extent) {
+            assert!(
+                (actual - f64::from(expected)).abs() <= 1.0,
+                "{id}: {actual} vs. {expected}"
+            );
+        }
+        let center = [
+            f64::from(extent[0] + extent[2]) / 2.0,
+            f64::from(extent[1] + extent[3]) / 2.0,
+        ];
+        for (actual, expected) in anchor
+            .center
+            .expect("anchor center")
+            .into_iter()
+            .zip(center)
+        {
+            assert!(
+                (actual - expected).abs() <= 1.0,
+                "{id}: {actual} vs. {expected}"
+            );
+        }
+    }
+
+    let single_path = dir.join("single.png");
+    write_export(&doc, None, source, &single_path, Some("1"), 600, true)
+        .expect("export single page");
+    let single_meta =
+        ScultaMeta::read_from_path(&sidecar_path_for(&single_path)).expect("read single meta");
+    assert_eq!(single_meta.units, "pt");
+    assert_eq!(
+        single_meta.semantic_anchors["page_1"].bbox,
+        [0.0, 0.0, 612.0, 792.0]
+    );
+    assert_eq!(
+        single_meta.bounds.expect("single bounds").intrinsic_px,
+        Some([464, 600])
+    );
+
+    let repeat_path = dir.join("repeated-page.png");
+    write_export(&doc, None, source, &repeat_path, Some("2,2"), 1200, true)
+        .expect("export repeated page");
+    let repeat_meta = ScultaMeta::read_from_path(&sidecar_path_for(&repeat_path))
+        .expect("read repeated-page sidecar");
+    assert_eq!(repeat_meta.units, "px");
+    assert_eq!(repeat_meta.semantic_anchors.len(), 2);
+    assert_eq!(
+        repeat_meta.semantic_anchors["page_2"].bbox,
+        [16.0, 16.0, 316.0, 616.0]
+    );
+    let [x, y] = repeat_meta.semantic_anchors["blue"]
+        .center
+        .expect("repeat center");
+    let [grid_x, grid_y] = anchors["blue"].center.expect("grid center");
+    assert!((grid_x - x - 562.0).abs() < 1e-9);
+    assert_eq!(grid_y, y);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

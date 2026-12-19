@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::{self, Read};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
@@ -11,7 +12,7 @@ use sculta_core::proof::DEFAULT_PROOF_SIZE_PX;
 use sculta_doc::TOOL_NAME;
 use sculta_doc::bench::{BenchOptions, run_bench};
 use sculta_doc::mcp::ScultaDocMcp;
-use sculta_doc::session::{DocSession, EvalRequest, ExportRequest, InspectRequest};
+use sculta_doc::session::{DocSession, DocState, EvalRequest, ExportRequest, InspectRequest};
 
 #[derive(Parser)]
 #[command(
@@ -36,6 +37,9 @@ enum Commands {
         /// Disable deterministic structural lints
         #[arg(long)]
         no_lint: bool,
+        /// Require exactly N compiled pages before exporting. A mismatch exits with code 3 even with --no-strict or --no-lint.
+        #[arg(long, value_name = "N")]
+        expected_pages: Option<NonZeroU32>,
         /// Root directory for resolving relative .typ includes and assets
         #[arg(long, value_name = "DIR")]
         root: Option<PathBuf>,
@@ -239,6 +243,7 @@ fn run() -> ExitCode {
             file,
             no_strict,
             no_lint,
+            expected_pages,
             root,
             date,
             lock,
@@ -255,17 +260,20 @@ fn run() -> ExitCode {
                 }
             };
             let mut session = DocSession::new();
-            let outcome = session.eval(EvalRequest {
-                code: input.code,
-                root_dir: input.root_dir,
-                date,
-                lock_path: input.lock_path,
-                strict: !no_strict,
-                lint: !no_lint,
-                out,
-                pages,
-                size,
-            });
+            let outcome = session.eval_with_expected_pages(
+                EvalRequest {
+                    code: input.code,
+                    root_dir: input.root_dir,
+                    date,
+                    lock_path: input.lock_path,
+                    strict: !no_strict,
+                    lint: !no_lint,
+                    out,
+                    pages,
+                    size,
+                },
+                expected_pages,
+            );
             if json || outcome.exit_code != ExitCode::Success {
                 let text = serde_json::to_string_pretty(&outcome.json).unwrap_or_default();
                 if outcome.exit_code == ExitCode::Success {
@@ -356,29 +364,21 @@ fn run() -> ExitCode {
                     return ExitCode::CliIoError;
                 }
             };
-            let mut session = DocSession::new();
-            let eval_out = session.eval(EvalRequest {
-                code: input.code,
+            let state = DocState {
+                source: input.code,
                 root_dir: input.root_dir,
-                date,
                 lock_path: input.lock_path,
-                strict: true,
-                lint: true,
-                ..EvalRequest::default()
-            });
-            if eval_out.exit_code != ExitCode::Success {
-                eprintln!(
-                    "{}",
-                    serde_json::to_string_pretty(&eval_out.json).unwrap_or_default()
-                );
-                return eval_out.exit_code;
-            }
-            match session.export(ExportRequest {
-                paths: out,
-                pages,
-                size,
-                emit_meta: !no_meta,
-            }) {
+                date_override: date,
+            };
+            match DocSession::new().export_source(
+                &state,
+                ExportRequest {
+                    paths: out,
+                    pages,
+                    size,
+                    emit_meta: !no_meta,
+                },
+            ) {
                 Ok(exported) => {
                     println!(
                         "{}",
@@ -387,8 +387,11 @@ fn run() -> ExitCode {
                     ExitCode::Success
                 }
                 Err(err) => {
-                    eprintln!("{TOOL_NAME}: {err}");
-                    ExitCode::CliIoError
+                    eprintln!(
+                        "{}",
+                        serde_json::to_string_pretty(&err.json).unwrap_or_default()
+                    );
+                    err.exit_code
                 }
             }
         }

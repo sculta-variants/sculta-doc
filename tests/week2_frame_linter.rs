@@ -101,6 +101,105 @@ fn clean_light_and_dark_decks_pass_with_silent_envelope_and_rich_inspect() {
 }
 
 #[test]
+fn figure_ref_contains_caption_descenders_at_large_text_sizes() {
+    let tmp = std::env::temp_dir().join("sculta_doc_week2_figure_caption");
+    std::fs::create_dir_all(&tmp).unwrap();
+    write_test_png(&tmp.join("chart.png"), 512, 288, [37, 99, 235, 255]);
+
+    for size in [22, 26] {
+        let code = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter")[
+  #set text({size}pt)
+  #figure-ref("chart.png", width: 180pt, caption: "A proof with cropped glyphs.", id: "proof")
+]
+"##
+        );
+        let mut session = DocSession::new();
+        let res = session.eval(EvalRequest {
+            code,
+            root_dir: Some(tmp.clone()),
+            ..EvalRequest::default()
+        });
+        assert_eq!(res.exit_code, ExitCode::Success, "{size}pt: {}", res.json);
+        let inspected = session.inspect(InspectRequest::default()).unwrap();
+        let page = &inspected["page_details"][0];
+        let figure = &page["containers"][0];
+        let asset = &page["assets"][0];
+        assert_eq!(figure["id"], "proof");
+        assert_eq!(asset["container_id"], "proof");
+        assert!(
+            figure["bbox"][3].as_f64().unwrap()
+                > asset["bbox"][3].as_f64().unwrap() + f64::from(size)
+        );
+    }
+
+    std::fs::remove_dir_all(&tmp).unwrap();
+}
+
+#[test]
+fn figure_ref_checks_sidecar_dpi_only_for_rasters() {
+    let tmp = std::env::temp_dir().join("sculta_doc_week2_sidecar_dpi");
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(
+        tmp.join("chart.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180"/></svg>"#,
+    )
+    .unwrap();
+    write_test_png(&tmp.join("low.png"), 160, 90, [37, 99, 235, 255]);
+    write_test_png(&tmp.join("high.png"), 480, 270, [37, 99, 235, 255]);
+
+    for (path, format, warning_source) in [
+        ("chart.svg", "svg", None),
+        ("low.png", "png", Some("Raster image")),
+        ("high.png", "png", Some("Sidecar intrinsic_px")),
+    ] {
+        let meta = serde_json::json!({
+            "schema_version": "1.0",
+            "producer": {
+                "tool": "test",
+                "version": "0.1.0",
+                "source_sha256": sculta_core::meta::sha256_hex(path.as_bytes()),
+            },
+            "artifact_path": path,
+            "format": format,
+            "units": "pt",
+            "bounds": {"width": 320, "height": 180, "intrinsic_px": [160, 90]},
+        });
+        std::fs::write(sidecar_path_for(&tmp.join(path)), meta.to_string()).unwrap();
+
+        let code = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter")[
+  #figure-ref("{path}", width: 180pt, id: "chart")
+]
+"##
+        );
+        let res = DocSession::new().eval(EvalRequest {
+            code,
+            root_dir: Some(tmp.clone()),
+            ..EvalRequest::default()
+        });
+        assert_eq!(res.exit_code, ExitCode::Success, "{path}: {}", res.json);
+        if let Some(source) = warning_source {
+            let warnings = res.json["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), 1, "{path}: {}", res.json);
+            let warning = &warnings[0];
+            assert_eq!(warning["code"], "ASSET_INTEGRITY");
+            assert_eq!(warning["target"], "chart");
+            assert_eq!(warning["measured"], 64.0);
+            assert!(warning["message"].as_str().unwrap().starts_with(source));
+        } else {
+            assert_eq!(res.json["summary"]["warnings"], 0, "{path}: {}", res.json);
+        }
+    }
+
+    std::fs::remove_dir_all(&tmp).unwrap();
+}
+
+#[test]
 fn container_and_page_overflow_trigger_rollback_and_attribution() {
     let mut session = DocSession::new();
     let clean = r##"

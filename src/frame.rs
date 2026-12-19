@@ -1,12 +1,13 @@
 //! Deterministic Typst `Frame`-tree walker extracting page-space geometry,
 //! semantic `@sculta/doc` containers, colors, fonts, and asset telemetry.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use sculta_core::lint::Rect2D;
-use typst::foundations::{Dict, Value};
+use typst::foundations::{Dict, StyleChain, Value};
 use typst::introspection::{Location as TypstLocation, MetadataElem, Tag};
 use typst::layout::{Frame, FrameItem, FrameKind, GroupItem, Point, Transform};
+use typst::pdf::{ArtifactElem, ArtifactKind};
 use typst::syntax::{Source, Span};
 use typst::visualize::{Color, Geometry, ImageFormat, Paint};
 use typst_layout::PagedDocument;
@@ -196,8 +197,70 @@ pub struct ExtractedDocument {
     pub has_doc_setup: bool,
     /// Extracted per-page geometry and telemetry.
     pub pages: Vec<ExtractedPage>,
+    /// Explicit slide and section-page extents in physical page order.
+    pub slide_scopes: Vec<SlideScope>,
     /// Sorted set of font family names referenced in the compiled frames.
     pub fonts: BTreeSet<String>,
+}
+
+/// Physical pages spanned by one explicit slide or section page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlideScope {
+    /// Semantic role declared by the stdlib helper.
+    pub role: String,
+    /// Author-supplied identifier, when present.
+    pub id: Option<String>,
+    /// Physical page on which the scope opens.
+    pub first_page: u32,
+    /// Last physical page containing the scope, including deferred content.
+    pub last_page: u32,
+}
+
+#[derive(Default)]
+struct SlideBoundaries {
+    starts: Vec<(TypstLocation, u32, String, Option<String>)>,
+    ends: HashMap<TypstLocation, u32>,
+    deferred_scopes: Vec<(TypstLocation, TypstLocation)>,
+    deferred_end_pages: HashMap<TypstLocation, u32>,
+}
+
+impl SlideBoundaries {
+    fn record_end(&mut self, scope: TypstLocation, page: u32) {
+        self.ends
+            .entry(scope)
+            .and_modify(|last| *last = (*last).max(page))
+            .or_insert(page);
+    }
+
+    fn record_deferred_page(&mut self, parent: TypstLocation, page: u32) {
+        self.deferred_end_pages
+            .entry(parent)
+            .and_modify(|last| *last = (*last).max(page))
+            .or_insert(page);
+    }
+
+    fn into_scopes(mut self) -> Vec<SlideScope> {
+        for (item, scope) in self.deferred_scopes {
+            if let Some(last_page) = self.ends.get_mut(&scope)
+                && let Some(item_page) = self.deferred_end_pages.get(&item)
+            {
+                *last_page = (*last_page).max(*item_page);
+            }
+        }
+
+        self.starts
+            .into_iter()
+            .filter_map(|(scope, first_page, role, id)| {
+                let last_page = (*self.ends.get(&scope)?).max(first_page);
+                Some(SlideScope {
+                    role,
+                    id,
+                    first_page,
+                    last_page,
+                })
+            })
+            .collect()
+    }
 }
 
 /// Extracts page-space geometry, semantic container bounds, colors, and assets from `doc`.
@@ -207,6 +270,7 @@ pub fn extract_document(doc: &PagedDocument, main_source: Option<&Source>) -> Ex
     let mut has_doc_setup = false;
     let mut fonts = BTreeSet::new();
     let mut pages = Vec::with_capacity(doc.pages().len());
+    let mut slide_boundaries = SlideBoundaries::default();
 
     // First pre-scan root tags or allow page walk to capture `doc_config` immediately
     // so page 1's whitespace calculation has the exact `safe_margin_pt`.
@@ -237,6 +301,8 @@ pub fn extract_document(doc: &PagedDocument, main_source: Option<&Source>) -> Ex
             fonts: &mut fonts,
             slide_role: None,
             slide_id: None,
+            slide_boundaries: &mut slide_boundaries,
+            page_scope_state: PageScopeState::default(),
             z_counter: 0,
             role_seq: 0,
             seen_container_tags: HashSet::new(),
@@ -247,7 +313,8 @@ pub fn extract_document(doc: &PagedDocument, main_source: Option<&Source>) -> Ex
             images: Vec::new(),
         };
 
-        walker.walk_frame(&page.frame, Transform::identity(), None, None);
+        walker.walk_frame(&page.frame, Transform::identity(), None, None, false);
+        walker.finish_page_slide_ends();
 
         let mut extracted_page = ExtractedPage {
             page: page_num,
@@ -274,6 +341,7 @@ pub fn extract_document(doc: &PagedDocument, main_source: Option<&Source>) -> Ex
         config,
         has_doc_setup,
         pages,
+        slide_scopes: slide_boundaries.into_scopes(),
         fonts,
     }
 }
@@ -314,6 +382,25 @@ struct ContainerTagMatch {
     location: TypstLocation,
 }
 
+#[derive(Default)]
+struct PageScopeState {
+    /// Active marginal `ArtifactElem` locations (`Header`, `Footer`, `Background`)
+    /// so repeating page chrome never counts as slide/body content on a page.
+    marginal_artifacts: Vec<TypstLocation>,
+    /// True once any non-marginal, non-insertion content item or slide start has been
+    /// visited on this page.
+    seen_in_flow_content: bool,
+    /// True once any non-marginal content item at all (including out-of-flow floats
+    /// and footnotes, or slide starts) has been visited on this page.
+    seen_any_content: bool,
+    /// `sculta_slide_end` scopes seen before any non-marginal in-flow content on this
+    /// page. Resolved at the end of the page walk: if any non-marginal content appears
+    /// on this page, these tags preceded this page (`Item::Tags` or `work.tags`
+    /// migration) and belong to `page_num - 1`; otherwise this is a blank page created
+    /// by the slide and they belong to `page_num`.
+    leading_ends: Vec<TypstLocation>,
+}
+
 struct PageWalker<'a> {
     page_num: u32,
     main_source: Option<&'a Source>,
@@ -322,6 +409,8 @@ struct PageWalker<'a> {
     fonts: &'a mut BTreeSet<String>,
     slide_role: Option<String>,
     slide_id: Option<String>,
+    slide_boundaries: &'a mut SlideBoundaries,
+    page_scope_state: PageScopeState,
     z_counter: usize,
     role_seq: usize,
     seen_container_tags: HashSet<TypstLocation>,
@@ -333,12 +422,34 @@ struct PageWalker<'a> {
 }
 
 impl PageWalker<'_> {
+    fn note_page_content(&mut self, in_insertion: bool) {
+        if !self.page_scope_state.marginal_artifacts.is_empty() {
+            return;
+        }
+        self.page_scope_state.seen_any_content = true;
+        if !in_insertion {
+            self.page_scope_state.seen_in_flow_content = true;
+        }
+    }
+
+    fn finish_page_slide_ends(&mut self) {
+        let end_page = if self.page_scope_state.seen_any_content {
+            self.page_num.saturating_sub(1).max(1)
+        } else {
+            self.page_num
+        };
+        for scope in std::mem::take(&mut self.page_scope_state.leading_ends) {
+            self.slide_boundaries.record_end(scope, end_page);
+        }
+    }
+
     fn walk_frame(
         &mut self,
         frame: &Frame,
         ts: Transform,
         clip_rect: Option<Rect2D>,
         mut owner_container_idx: Option<usize>,
+        in_insertion: bool,
     ) {
         for (pos, item) in frame.items() {
             match item {
@@ -346,29 +457,57 @@ impl PageWalker<'_> {
                     let child_ts = ts
                         .pre_concat(Transform::translate(pos.x, pos.y))
                         .pre_concat(group.transform);
-                    self.visit_group(group, child_ts, clip_rect);
+                    self.visit_group(group, child_ts, clip_rect, in_insertion);
                 }
                 FrameItem::Text(text) => {
+                    self.note_page_content(in_insertion);
                     let item_ts = ts.pre_concat(Transform::translate(pos.x, pos.y));
                     self.visit_text(text, item_ts, clip_rect);
                 }
                 FrameItem::Shape(shape, span) => {
+                    self.note_page_content(in_insertion);
                     let item_ts = ts.pre_concat(Transform::translate(pos.x, pos.y));
                     self.visit_shape(shape, *span, item_ts, clip_rect, &mut owner_container_idx);
                 }
                 FrameItem::Image(image, size, span) => {
+                    self.note_page_content(in_insertion);
                     let item_ts = ts.pre_concat(Transform::translate(pos.x, pos.y));
                     self.visit_image(image, *size, *span, item_ts, clip_rect);
                 }
                 FrameItem::Tag(Tag::Start(content, _)) => {
-                    self.visit_start_tag(content);
+                    self.visit_start_tag(content, in_insertion);
                 }
-                FrameItem::Tag(Tag::End(..)) | FrameItem::Link(..) => {}
+                FrameItem::Tag(Tag::End(loc, ..)) => {
+                    if let Some(pos) = self
+                        .page_scope_state
+                        .marginal_artifacts
+                        .iter()
+                        .rposition(|active| active == loc)
+                    {
+                        self.page_scope_state.marginal_artifacts.remove(pos);
+                    }
+                }
+                FrameItem::Link(..) => {
+                    self.note_page_content(in_insertion);
+                }
             }
         }
     }
 
-    fn visit_group(&mut self, group: &GroupItem, child_ts: Transform, clip_rect: Option<Rect2D>) {
+    fn visit_group(
+        &mut self,
+        group: &GroupItem,
+        child_ts: Transform,
+        clip_rect: Option<Rect2D>,
+        in_insertion: bool,
+    ) {
+        // Typst attaches each laid-out footnote and floating place fragment to its reference.
+        if let Some(parent) = group.parent {
+            self.slide_boundaries
+                .record_deferred_page(parent.location, self.page_num);
+        }
+        let child_in_insertion = in_insertion || group.parent.is_some();
+
         let group_bbox = transform_rect(
             0.0,
             0.0,
@@ -416,14 +555,39 @@ impl PageWalker<'_> {
                 bbox: group_bbox,
             });
             let active_idx = self.container_stack.len() - 1;
-            self.walk_frame(&group.frame, child_ts, child_clip, Some(active_idx));
+            self.walk_frame(
+                &group.frame,
+                child_ts,
+                child_clip,
+                Some(active_idx),
+                child_in_insertion,
+            );
             self.container_stack.pop();
         } else {
-            self.walk_frame(&group.frame, child_ts, child_clip, None);
+            self.walk_frame(&group.frame, child_ts, child_clip, None, child_in_insertion);
+        }
+
+        if !child_in_insertion
+            && group.frame.kind() == FrameKind::Hard
+            && group.frame.items().next().is_none()
+            && (group.frame.width().to_pt() > 0.0 || group.frame.height().to_pt() > 0.0)
+        {
+            self.note_page_content(false);
         }
     }
 
-    fn visit_start_tag(&mut self, content: &typst::foundations::Content) {
+    fn visit_start_tag(&mut self, content: &typst::foundations::Content, in_insertion: bool) {
+        if let Some(artifact) = content.to_packed::<ArtifactElem>()
+            && matches!(
+                artifact.kind.get(StyleChain::default()),
+                ArtifactKind::Header | ArtifactKind::Footer | ArtifactKind::Background
+            )
+            && let Some(loc) = content.location()
+        {
+            self.page_scope_state.marginal_artifacts.push(loc);
+            return;
+        }
+
         let Some(meta) = content.to_packed::<MetadataElem>() else {
             return;
         };
@@ -437,13 +601,40 @@ impl PageWalker<'_> {
             return;
         }
 
-        if dict_bool(dict, "sculta_slide") == Some(true) {
-            if let Some(role) = dict_str(dict, "role") {
-                self.slide_role = Some(role);
+        if dict_bool(dict, "sculta_slide") == Some(true)
+            && let Some(role) = dict_str(dict, "role")
+        {
+            self.note_page_content(in_insertion);
+            let id = dict_str(dict, "sculta_id").filter(|id| !id.is_empty());
+            if let Some(scope) = dict_location(dict, "sculta_slide_scope") {
+                self.slide_boundaries
+                    .starts
+                    .push((scope, self.page_num, role.clone(), id.clone()));
             }
-            if let Some(id) = dict_str(dict, "sculta_id").filter(|s| !s.is_empty()) {
-                self.slide_id = Some(id);
+            self.slide_role = Some(role);
+            self.slide_id = id;
+        }
+
+        if let Some(scope) = dict_location(dict, "sculta_slide_end") {
+            if !in_insertion && !self.page_scope_state.seen_in_flow_content {
+                self.page_scope_state.leading_ends.push(scope);
+            } else {
+                self.slide_boundaries.record_end(scope, self.page_num);
             }
+        }
+
+        if let Some(scope) = dict_location(dict, "sculta_slide_note")
+            && let Some(note) = dict_location(dict, "note")
+        {
+            self.slide_boundaries.deferred_scopes.push((note, scope));
+        }
+
+        if let Some(scope) = dict_location(dict, "sculta_slide_float")
+            && let Some(float_loc) = dict_location(dict, "float")
+        {
+            self.slide_boundaries
+                .deferred_scopes
+                .push((float_loc, scope));
         }
     }
 
@@ -697,6 +888,13 @@ fn dict_bool(dict: &Dict, key: &str) -> Option<bool> {
         Value::Bool(v) => Some(*v),
         _ => None,
     }
+}
+
+fn dict_location(dict: &Dict, key: &str) -> Option<TypstLocation> {
+    let Value::Dyn(value) = dict.get(key).ok()? else {
+        return None;
+    };
+    value.downcast::<TypstLocation>().copied()
 }
 
 fn dict_str(dict: &Dict, key: &str) -> Option<String> {

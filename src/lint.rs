@@ -89,6 +89,7 @@ pub fn lint_document_with_context(
     }
 
     check_reproducibility(extracted, ctx, &mut diagnostics);
+    check_slide_page_ownership(extracted, &mut diagnostics);
 
     for (page_idx, page) in extracted.pages.iter().enumerate() {
         if page.width_pt < 16.0 || page.height_pt < 16.0 {
@@ -145,6 +146,46 @@ pub fn lint_document_with_context(
     let mut report = LintReport::from_diagnostics(TOOL_NAME, strict, Some(elapsed_ms), diagnostics);
     populate_metrics_and_facts(&mut report, extracted);
     report
+}
+
+fn check_slide_page_ownership(extracted: &ExtractedDocument, diagnostics: &mut Vec<Diagnostic>) {
+    for (index, scope) in extracted.slide_scopes.iter().enumerate() {
+        if scope.last_page <= scope.first_page {
+            continue;
+        }
+
+        let occurrence = index + 1;
+        let first_spill = scope.first_page + 1;
+        let page_count = scope.last_page - scope.first_page + 1;
+        let target = scope
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("{} #{occurrence}", scope.role));
+        let description = match &scope.id {
+            Some(id) => format!("{} {id:?} (occurrence {occurrence})", scope.role),
+            None => target.clone(),
+        };
+        diagnostics.push(Diagnostic {
+            code: DiagnosticCode::Overflow,
+            severity: Severity::Error,
+            target: Some(target),
+            location: Some(Location {
+                page: Some(first_spill),
+                line: None,
+                bbox: None,
+            }),
+            message: format!(
+                "{description} starts on page {} and spills onto page {first_spill}. \
+                 It spans {page_count} physical pages and must fit on one.",
+                scope.first_page
+            ),
+            measured: Some(f64::from(page_count)),
+            limit: Some(1.0),
+            hint: Some(String::from(
+                "Fit the content on one page or split it into separate explicit slides.",
+            )),
+        });
+    }
 }
 
 fn check_overflow(page: &ExtractedPage, safe_margin_pt: f64, diagnostics: &mut Vec<Diagnostic>) {
@@ -253,6 +294,11 @@ fn check_overflow(page: &ExtractedPage, safe_margin_pt: f64, diagnostics: &mut V
         {
             let cont_over = Rect2D::overflow_amount(text.bbox, container.bbox);
             if cont_over > OVERFLOW_TOLERANCE_PT {
+                let hint = if container.role == "figure-ref" {
+                    "Shorten the figure caption or give the figure more layout space."
+                } else {
+                    "Reduce body text, split across two containers/slides, or use card(density: \"compact\")."
+                };
                 record_overflow(
                     "container",
                     cid.clone(),
@@ -264,9 +310,7 @@ fn check_overflow(page: &ExtractedPage, safe_margin_pt: f64, diagnostics: &mut V
                         "Text frame overflows container `{cid}` ({}) by {cont_over:.1}pt.",
                         container.role
                     ),
-                    String::from(
-                        "Reduce body text, split across two containers/slides, or use card(density: \"compact\").",
-                    ),
+                    String::from(hint),
                 );
             }
         }
@@ -1172,7 +1216,7 @@ fn check_assets(
                                         extracted,
                                         dpi_floor,
                                         aspect_reported,
-                                        dpi_reported,
+                                        check_sidecar_dpi: img.is_raster && !dpi_reported,
                                     },
                                     diagnostics,
                                 );
@@ -1196,7 +1240,7 @@ struct SidecarCheckInput<'a> {
     extracted: &'a ExtractedDocument,
     dpi_floor: f64,
     aspect_reported: bool,
-    dpi_reported: bool,
+    check_sidecar_dpi: bool,
 }
 
 fn check_asset_sidecar(input: &SidecarCheckInput<'_>, diagnostics: &mut Vec<Diagnostic>) {
@@ -1210,7 +1254,6 @@ fn check_asset_sidecar(input: &SidecarCheckInput<'_>, diagnostics: &mut Vec<Diag
     let extracted = input.extracted;
     let dpi_floor = input.dpi_floor;
     let aspect_reported = input.aspect_reported;
-    let dpi_reported = input.dpi_reported;
     let rendered_w = img_bbox.width();
     let rendered_h = img_bbox.height();
 
@@ -1246,7 +1289,7 @@ fn check_asset_sidecar(input: &SidecarCheckInput<'_>, diagnostics: &mut Vec<Diag
             }
         }
 
-        if !dpi_reported
+        if input.check_sidecar_dpi
             && let Some([pw, ph]) = bounds.intrinsic_px
             && pw > 0
             && ph > 0
