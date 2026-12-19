@@ -89,6 +89,7 @@ pub fn lint_document_with_context(
     }
 
     check_reproducibility(extracted, ctx, &mut diagnostics);
+    check_single_sheet_ownership(extracted, &mut diagnostics);
     check_slide_page_ownership(extracted, &mut diagnostics);
 
     for (page_idx, page) in extracted.pages.iter().enumerate() {
@@ -146,6 +147,32 @@ pub fn lint_document_with_context(
     let mut report = LintReport::from_diagnostics(TOOL_NAME, strict, Some(elapsed_ms), diagnostics);
     populate_metrics_and_facts(&mut report, extracted);
     report
+}
+
+fn check_single_sheet_ownership(extracted: &ExtractedDocument, diagnostics: &mut Vec<Diagnostic>) {
+    if !extracted.config.single_sheet || extracted.pages.len() <= 1 {
+        return;
+    }
+    let count = extracted.pages.len();
+    diagnostics.push(Diagnostic {
+        code: DiagnosticCode::Overflow,
+        severity: Severity::Error,
+        target: Some(String::from("doc-setup")),
+        location: Some(Location {
+            page: Some(2),
+            line: None,
+            bbox: None,
+        }),
+        message: format!(
+            "Single-sheet document (`{}`) spans {count} physical pages and spills onto page 2.",
+            extracted.config.format
+        ),
+        measured: Some(count as f64),
+        limit: Some(1.0),
+        hint: Some(String::from(
+            "Tighten card heights/spacing to fit on 1 sheet, or set `single_sheet: false` in #doc-setup for flowing multi-page output.",
+        )),
+    });
 }
 
 fn check_slide_page_ownership(extracted: &ExtractedDocument, diagnostics: &mut Vec<Diagnostic>) {
@@ -294,10 +321,22 @@ fn check_overflow(page: &ExtractedPage, safe_margin_pt: f64, diagnostics: &mut V
         {
             let cont_over = Rect2D::overflow_amount(text.bbox, container.bbox);
             if cont_over > OVERFLOW_TOLERANCE_PT {
+                let page_free_pt = safe_rect
+                    .map(|s| (s.y1 - container.bbox.y1).max(0.0))
+                    .unwrap_or(0.0);
                 let hint = if container.role == "figure-ref" {
-                    "Shorten the figure caption or give the figure more layout space."
+                    format!(
+                        "Container `{cid}` overflows by {cont_over:.1}pt (height {:.1}pt, {:.1}pt free below to safe margin): shorten caption or lower figure width/height.",
+                        container.bbox.height(),
+                        page_free_pt
+                    )
                 } else {
-                    "Reduce body text, split across two containers/slides, or use card(density: \"compact\")."
+                    format!(
+                        "Container `{cid}` overflows by {cont_over:.1}pt (height {:.1}pt, {:.1}pt free below to safe margin): grow height, switch to `card(density: \"compact\")`, or cut ~{} line(s).",
+                        container.bbox.height(),
+                        page_free_pt,
+                        ((cont_over / 15.0).ceil() as u32).max(1)
+                    )
                 };
                 record_overflow(
                     "container",
@@ -310,7 +349,7 @@ fn check_overflow(page: &ExtractedPage, safe_margin_pt: f64, diagnostics: &mut V
                         "Text frame overflows container `{cid}` ({}) by {cont_over:.1}pt.",
                         container.role
                     ),
-                    String::from(hint),
+                    hint,
                 );
             }
         }
@@ -943,6 +982,36 @@ fn check_typography_page(
         });
     }
 
+    // Warn on double-escaped literal `\$` before digits (common Typst authoring bug).
+    for text in &page.texts {
+        if has_literal_escaped_dollar(&text.text) {
+            let target = text
+                .container_id
+                .clone()
+                .unwrap_or_else(|| format!("page_{}", page.page));
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::Typography,
+                severity: Severity::Warning,
+                target: Some(target),
+                location: Some(Location {
+                    page: Some(page.page),
+                    line: text.line,
+                    bbox: Some([text.bbox.x0, text.bbox.y0, text.bbox.x1, text.bbox.y1]),
+                }),
+                message: format!(
+                    "Literal backslash-escaped dollar sign found in `{}`.",
+                    snippet(&text.text)
+                ),
+                measured: None,
+                limit: None,
+                hint: Some(String::from(
+                    "In markup ([...]), write single `\\$2.4M`; in quoted strings (\"...\"), write plain \"$2.4M\" with no backslash.",
+                )),
+            });
+            break;
+        }
+    }
+
     if page.whitespace_ratio < MIN_WHITESPACE_RATIO && page.texts.len() >= 4 {
         diagnostics.push(Diagnostic {
             code: DiagnosticCode::Typography,
@@ -1016,8 +1085,11 @@ fn check_alignment(page: &ExtractedPage, diagnostics: &mut Vec<Diagnostic>) {
             let disjoint_x = a.bbox.x1 <= b.bbox.x0 + 0.1 || b.bbox.x1 <= a.bbox.x0 + 0.1;
 
             if overlap_x && disjoint_y {
+                let w_a = a.bbox.width().max(1.0);
+                let w_b = b.bbox.width().max(1.0);
+                let similar_width = w_a.min(w_b) / w_a.max(w_b) >= 0.7;
                 let drift = (a.bbox.x0 - b.bbox.x0).abs();
-                if (1.0..=5.0).contains(&drift) {
+                if similar_width && (1.0..=5.0).contains(&drift) {
                     diagnostics.push(Diagnostic {
                         code: DiagnosticCode::Alignment,
                         severity: Severity::Warning,
@@ -1033,7 +1105,10 @@ fn check_alignment(page: &ExtractedPage, diagnostics: &mut Vec<Diagnostic>) {
                         ),
                         measured: Some(round_1(drift)),
                         limit: Some(1.0),
-                        hint: Some(String::from("Align sibling left edges cleanly inside stack/grid.")),
+                        hint: Some(format!(
+                            "Align left edges of `{}` and `{}` inside the same #stack or #grid.",
+                            a.id, b.id
+                        )),
                     });
                 }
             } else if overlap_y && disjoint_x {
@@ -1054,7 +1129,10 @@ fn check_alignment(page: &ExtractedPage, diagnostics: &mut Vec<Diagnostic>) {
                         ),
                         measured: Some(round_1(drift)),
                         limit: Some(1.0),
-                        hint: Some(String::from("Align sibling top edges inside cols/grid.")),
+                        hint: Some(format!(
+                            "Align top edges of `{}` and `{}` inside the same #cols or #grid row.",
+                            a.id, b.id
+                        )),
                     });
                 }
             }
@@ -1359,10 +1437,10 @@ fn check_asset_sidecar(input: &SidecarCheckInput<'_>, diagnostics: &mut Vec<Diag
         }
 
         if extracted.has_doc_setup {
-            let doc_surface = if extracted.config.theme == "slate-dark" {
-                [30, 41, 59]
-            } else {
-                [255, 255, 255]
+            let doc_surface = match extracted.config.theme.as_str() {
+                "slate-dark" => [30, 41, 59],
+                "midnight-dark" => [21, 31, 50],
+                _ => [255, 255, 255],
             };
             let delta_lum = (relative_luminance(asset_bg) - relative_luminance(doc_surface)).abs();
             if delta_lum > 0.65 {
@@ -1382,7 +1460,7 @@ fn check_asset_sidecar(input: &SidecarCheckInput<'_>, diagnostics: &mut Vec<Diag
                     measured: Some((delta_lum * 100.0).round() / 100.0),
                     limit: Some(0.65),
                     hint: Some(format!(
-                        "Re-export `{rel}` matching theme `{}` or switch document theme.",
+                        "Use a theme-matched asset variant (e.g. `*_dark.svg` on dark themes), wrap with `#figure-ref(..., frame: true)`, or switch document theme from `{}`.",
                         extracted.config.theme
                     )),
                 });
@@ -1485,6 +1563,13 @@ fn snippet(s: &str) -> String {
         out.push_str("...");
     }
     out
+}
+
+fn has_literal_escaped_dollar(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes
+        .windows(3)
+        .any(|w| w[0] == b'\\' && w[1] == b'$' && w[2].is_ascii_digit())
 }
 
 fn round_1(val: f64) -> f64 {

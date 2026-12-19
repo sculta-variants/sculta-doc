@@ -101,6 +101,138 @@ fn clean_light_and_dark_decks_pass_with_silent_envelope_and_rich_inspect() {
 }
 
 #[test]
+fn all_four_themes_and_v1_5_visual_primitives_pass_cleanly() {
+    for theme in [
+        "slate-light",
+        "slate-dark",
+        "editorial-light",
+        "midnight-dark",
+    ] {
+        let deck = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+
+#doc-setup(format: "deck-16x9", theme: "{theme}", footer: "Sculta-Doc v1.5", version: "1.5.0")[
+  #cover-slide(
+    kicker: "Stage 1.5",
+    title: "Visual Craft & Reliability",
+    subtitle: "Format-aware typography, balanced footers, and semantic primitives.",
+    meta: "Independent Oracle Verified",
+    id: "cover",
+  )
+  #slide(kicker: "Metrics", title: "Performance Snapshot", id: "metrics_slide")[
+    #cols(gutter: 16pt, widths: (42%, 58%))[
+      #stack(gap: 10pt)[
+        #metric("214.5x", label: "Warm speedup vs Chrome", delta: "+329%", tone: "success", id: "m_speed")
+        #card(title: "Theme Tokens", variant: "flat", accent: "accent", id: "flat_card")[
+          Includes #badge("PASS", tone: "success"), #badge("WARN", tone: "warn"), and #badge("ERR", tone: "danger").
+        ]
+      ]
+    ][
+      #bar-chart(
+        id: "latency_bars",
+        title: "Compile + Proof Latency",
+        items: (
+          (label: "Sculta-Doc", value: 4.2, display: "4.2 ms", tone: "success"),
+          (label: "python-pptx", value: 112.8, display: "112.8 ms", tone: "warn"),
+          (label: "Chrome PDF+PNG", value: 898.8, display: "898.8 ms", tone: "danger"),
+        ),
+      )
+    ]
+  ]
+  #slide(kicker: "Roadmap", title: "Execution & Table", id: "road_slide")[
+    #timeline(
+      id: "tl_main",
+      items: (
+        (date: "Week 1", title: "Core", detail: "4-tool MCP", tone: "accent"),
+        (date: "Week 2", title: "Lint", detail: "Frame checks", tone: "accent_2"),
+        (date: "Week 3", title: "Lock", detail: "OFL + sidecars", tone: "success"),
+      ),
+    )
+    #v(10pt)
+    #table-clean(
+      id: "tbl_min",
+      headers: ("Check", "Threshold", "Status"),
+      rows: (("Oracle Pass", ">= 95%", "PASS"), ("Schema", "<= 950 tok", "PASS")),
+      align: (left, right, right),
+    )
+  ]
+]
+"##
+        );
+        let mut session = DocSession::new();
+        let res = session.eval(EvalRequest {
+            code: deck,
+            strict: true,
+            ..EvalRequest::default()
+        });
+        assert_eq!(
+            res.exit_code,
+            ExitCode::Success,
+            "theme {theme} failed: {}",
+            res.json
+        );
+        assert_eq!(
+            res.json["summary"]["errors"], 0,
+            "theme {theme} errors: {}",
+            res.json
+        );
+        assert_eq!(
+            res.json["summary"]["warnings"], 0,
+            "theme {theme} warnings: {}",
+            res.json
+        );
+    }
+}
+
+#[test]
+fn recipes_topic_cli_spec_and_escaped_dollar_warning_work() {
+    let mut session = DocSession::new();
+    let recipes = session
+        .inspect(InspectRequest {
+            topic: Some(String::from("recipes")),
+            ..InspectRequest::default()
+        })
+        .unwrap();
+    assert_eq!(recipes["topic"], "recipes");
+    assert!(recipes["skeletons"]["deck-16x9"].is_string());
+
+    let bin = env!("CARGO_BIN_EXE_sculta-doc");
+    let spec_out = Command::new(bin)
+        .args(["spec", "--topic", "recipes"])
+        .output()
+        .expect("run sculta-doc spec");
+    assert_eq!(spec_out.status.code(), Some(0));
+    let spec_json: serde_json::Value = serde_json::from_slice(&spec_out.stdout).unwrap();
+    assert_eq!(spec_json["topic"], "recipes");
+
+    let bad_dollar = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Funding")[
+    #metric("\\$2.4M", label: "Seed ask", id: "ask_card")
+  ]
+]
+"##;
+    let res = session.eval(EvalRequest {
+        code: String::from(bad_dollar),
+        ..EvalRequest::default()
+    });
+    assert_eq!(res.exit_code, ExitCode::Success, "{}", res.json);
+    assert!(
+        res.json["warnings"].as_array().unwrap().iter().any(|w| {
+            w["code"] == "TYPOGRAPHY"
+                && w["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("backslash-escaped dollar")
+        }),
+        "expected literal \\$ TYPOGRAPHY warning, got: {}",
+        res.json
+    );
+}
+
+#[test]
 fn figure_ref_contains_caption_descenders_at_large_text_sizes() {
     let tmp = std::env::temp_dir().join("sculta_doc_week2_figure_caption");
     std::fs::create_dir_all(&tmp).unwrap();

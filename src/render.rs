@@ -1,6 +1,6 @@
 //! PDF, SVG, PNG, contact-sheet proof, and `.sculta-meta.json` sidecar export.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -216,6 +216,7 @@ struct SheetPage {
 struct PngProof {
     image: RgbaImage,
     sheet_pages: Option<BTreeMap<usize, SheetPage>>,
+    single_page_idx: Option<usize>,
 }
 
 fn render_proof_image(
@@ -232,6 +233,7 @@ fn render_proof_image(
         return Ok(PngProof {
             image: render_page_rgba(doc, indices[0], max_size_px)?,
             sheet_pages: None,
+            single_page_idx: Some(indices[0]),
         });
     }
 
@@ -291,6 +293,7 @@ fn render_proof_image(
     Ok(PngProof {
         image,
         sheet_pages: Some(sheet_pages),
+        single_page_idx: None,
     })
 }
 
@@ -316,7 +319,11 @@ fn blit_sheet_page(sheet: &mut RgbaImage, frame: &RgbaImage, page: &SheetPage) {
 }
 
 enum SidecarGeometry<'a> {
-    PagePoints(Option<[u32; 2]>),
+    AllPages(Option<[u32; 2]>),
+    SinglePage {
+        page_idx: usize,
+        intrinsic_px: Option<[u32; 2]>,
+    },
     ContactSheet {
         size: [u32; 2],
         pages: &'a BTreeMap<usize, SheetPage>,
@@ -339,8 +346,8 @@ fn build_sidecar_meta(
     format: &str,
     geometry: SidecarGeometry<'_>,
 ) -> ScultaMeta {
-    let (units, bounds, sheet_pages) = match geometry {
-        SidecarGeometry::PagePoints(intrinsic_px) => (
+    let (units, bounds, sheet_pages, single_page_idx) = match geometry {
+        SidecarGeometry::AllPages(intrinsic_px) => (
             "pt",
             doc.pages().first().map(|page| BoundsMeta {
                 width: page.frame.width().to_pt(),
@@ -348,6 +355,20 @@ fn build_sidecar_meta(
                 intrinsic_px,
             }),
             None,
+            None,
+        ),
+        SidecarGeometry::SinglePage {
+            page_idx,
+            intrinsic_px,
+        } => (
+            "pt",
+            doc.pages().get(page_idx).map(|page| BoundsMeta {
+                width: page.frame.width().to_pt(),
+                height: page.frame.height().to_pt(),
+                intrinsic_px,
+            }),
+            None,
+            Some(page_idx),
         ),
         SidecarGeometry::ContactSheet { size, pages } => (
             "px",
@@ -357,11 +378,15 @@ fn build_sidecar_meta(
                 intrinsic_px: Some(size),
             }),
             Some(pages),
+            None,
         ),
     };
 
     let mut semantic_anchors = BTreeMap::new();
     for (idx, page) in doc.pages().iter().enumerate() {
+        if single_page_idx.is_some_and(|only| only != idx) {
+            continue;
+        }
         let bbox = if let Some(pages) = sheet_pages {
             let Some(tile) = pages.get(&(idx + 1)) else {
                 continue;
@@ -384,6 +409,9 @@ fn build_sidecar_meta(
     }
 
     for page in &extracted.pages {
+        if single_page_idx.is_some_and(|only| (only + 1) as u32 != page.page) {
+            continue;
+        }
         let tile = if let Some(pages) = sheet_pages {
             let Some(tile) = pages.get(&(page.page as usize)) else {
                 continue;
@@ -422,6 +450,20 @@ fn build_sidecar_meta(
                 (String::from("primary_ink"), String::from("#f8fafc")),
                 (String::from("muted_ink"), String::from("#cbd5e1")),
                 (String::from("accent"), String::from("#60a5fa")),
+            ]),
+            "editorial-light" => BTreeMap::from([
+                (String::from("background"), String::from("#faf8f5")),
+                (String::from("surface"), String::from("#ffffff")),
+                (String::from("primary_ink"), String::from("#1c1917")),
+                (String::from("muted_ink"), String::from("#57534e")),
+                (String::from("accent"), String::from("#3730a3")),
+            ]),
+            "midnight-dark" => BTreeMap::from([
+                (String::from("background"), String::from("#0b1120")),
+                (String::from("surface"), String::from("#151f32")),
+                (String::from("primary_ink"), String::from("#f1f5f9")),
+                (String::from("muted_ink"), String::from("#cbd5e1")),
+                (String::from("accent"), String::from("#38bdf8")),
             ]),
             _ => BTreeMap::from([
                 (String::from("background"), String::from("#f8fafc")),
@@ -494,8 +536,95 @@ fn maybe_write_sidecar(
         return Ok(());
     }
     let meta = build_sidecar_meta(ctx.doc, ctx.extracted, ctx.prov, out_path, format, geometry);
-    let sidecar = ScultaMeta::write_for_artifact(out_path, &meta).map_err(|e| e.to_string())?;
+    meta.validate().map_err(|e| e.to_string())?;
+    let sidecar = sculta_core::meta::sidecar_path_for(out_path);
+    let mut json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+    json.push('\n');
+    write_file_atomic(&sidecar, json.as_bytes())?;
     written_paths.push(sidecar);
+    Ok(())
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    ensure_parent_dir(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let tmp_path = parent.join(format!(".{fname}.sculta-tmp.{}", std::process::id()));
+    fs::write(&tmp_path, bytes)
+        .map_err(|e| format!("failed to write staged file `{}`: {e}", tmp_path.display()))?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to publish `{}`: {err}", path.display()));
+    }
+    Ok(())
+}
+
+/// Validates requested output paths, formats, page selections, and duplicate targets before writing.
+pub fn preflight_export_paths(
+    doc: &PagedDocument,
+    paths: &[String],
+    pages: Option<&str>,
+) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err(String::from("at least one export path must be provided"));
+    }
+    let selection = parse_page_selection(pages, doc.pages().len())?;
+    let mut seen_targets = BTreeSet::new();
+
+    for raw in paths {
+        let out_path = Path::new(raw);
+        let ext = out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .ok_or_else(|| format!("missing file extension on `{}`", out_path.display()))?;
+        match ext.as_str() {
+            "pdf" => {
+                if !seen_targets.insert(out_path.to_path_buf()) {
+                    return Err(format!(
+                        "duplicate export output path `{}`",
+                        out_path.display()
+                    ));
+                }
+            }
+            "svg" | "png" => {
+                let indices = resolve_indices(&selection, doc.pages().len());
+                if indices.is_empty() {
+                    return Err(format!(
+                        "cannot export {} for 0-page document",
+                        ext.to_ascii_uppercase()
+                    ));
+                }
+                if out_path.to_string_lossy().contains("{n}") {
+                    for idx in indices {
+                        let target = format_templated_path(out_path, idx + 1);
+                        if !seen_targets.insert(target.clone()) {
+                            return Err(format!(
+                                "duplicate export output path `{}`",
+                                target.display()
+                            ));
+                        }
+                    }
+                } else if !seen_targets.insert(out_path.to_path_buf()) {
+                    return Err(format!(
+                        "duplicate export output path `{}`",
+                        out_path.display()
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unsupported export format `.{other}` (supported: .pdf, .svg, .png)"
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -568,7 +697,6 @@ pub fn write_export_with_provenance(
 
     match ext.as_str() {
         "pdf" => {
-            ensure_parent_dir(out_path)?;
             let version_label = extracted_ref.config.version.as_deref().unwrap_or("draft");
             let pdf_ident = format!(
                 "{}:{}:{}",
@@ -577,14 +705,13 @@ pub fn write_export_with_provenance(
                 prov.source_sha256
             );
             let bytes = export_pdf_with_options(doc, Some(&pdf_ident), Some(prov.resolved_date))?;
-            fs::write(out_path, bytes)
-                .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
+            write_file_atomic(out_path, &bytes)?;
             written_paths.push(out_path.to_path_buf());
             maybe_write_sidecar(
                 &ctx,
                 out_path,
                 "pdf",
-                SidecarGeometry::PagePoints(None),
+                SidecarGeometry::AllPages(None),
                 &mut written_paths,
             )?;
         }
@@ -597,30 +724,33 @@ pub fn write_export_with_provenance(
             if has_template {
                 for idx in indices {
                     let target = format_templated_path(out_path, idx + 1);
-                    ensure_parent_dir(&target)?;
                     let svg = export_svg(doc, idx)?;
-                    fs::write(&target, svg)
-                        .map_err(|e| format!("failed to write `{}`: {e}", target.display()))?;
+                    write_file_atomic(&target, svg.as_bytes())?;
                     written_paths.push(target.clone());
                     maybe_write_sidecar(
                         &ctx,
                         &target,
                         "svg",
-                        SidecarGeometry::PagePoints(None),
+                        SidecarGeometry::SinglePage {
+                            page_idx: idx,
+                            intrinsic_px: None,
+                        },
                         &mut written_paths,
                     )?;
                 }
             } else {
-                ensure_parent_dir(out_path)?;
-                let svg = export_svg(doc, indices[0])?;
-                fs::write(out_path, svg)
-                    .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
+                let page_idx = indices[0];
+                let svg = export_svg(doc, page_idx)?;
+                write_file_atomic(out_path, svg.as_bytes())?;
                 written_paths.push(out_path.to_path_buf());
                 maybe_write_sidecar(
                     &ctx,
                     out_path,
                     "svg",
-                    SidecarGeometry::PagePoints(None),
+                    SidecarGeometry::SinglePage {
+                        page_idx,
+                        intrinsic_px: None,
+                    },
                     &mut written_paths,
                 )?;
             }
@@ -631,11 +761,9 @@ pub fn write_export_with_provenance(
                 let indices = resolve_indices(&selection, doc.pages().len());
                 for idx in indices {
                     let target = format_templated_path(out_path, idx + 1);
-                    ensure_parent_dir(&target)?;
                     let img = render_page_rgba(doc, idx, size)?;
                     let png_bytes = encode_png(&img).map_err(|e| e.to_string())?;
-                    fs::write(&target, &png_bytes)
-                        .map_err(|e| format!("failed to write `{}`: {e}", target.display()))?;
+                    write_file_atomic(&target, &png_bytes)?;
                     written_paths.push(target.clone());
                     if inline_png.is_none() {
                         inline_png = Some(png_bytes);
@@ -644,21 +772,25 @@ pub fn write_export_with_provenance(
                         &ctx,
                         &target,
                         "png",
-                        SidecarGeometry::PagePoints(Some([img.width, img.height])),
+                        SidecarGeometry::SinglePage {
+                            page_idx: idx,
+                            intrinsic_px: Some([img.width, img.height]),
+                        },
                         &mut written_paths,
                     )?;
                 }
             } else {
-                ensure_parent_dir(out_path)?;
                 let proof = render_proof_image(doc, &selection, size)?;
                 let png_bytes = encode_png(&proof.image).map_err(|e| e.to_string())?;
                 let size = [proof.image.width, proof.image.height];
                 let geometry = match &proof.sheet_pages {
                     Some(pages) => SidecarGeometry::ContactSheet { size, pages },
-                    None => SidecarGeometry::PagePoints(Some(size)),
+                    None => SidecarGeometry::SinglePage {
+                        page_idx: proof.single_page_idx.unwrap_or(0),
+                        intrinsic_px: Some(size),
+                    },
                 };
-                fs::write(out_path, &png_bytes)
-                    .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
+                write_file_atomic(out_path, &png_bytes)?;
                 written_paths.push(out_path.to_path_buf());
                 inline_png = Some(png_bytes);
                 maybe_write_sidecar(&ctx, out_path, "png", geometry, &mut written_paths)?;

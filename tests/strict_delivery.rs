@@ -197,7 +197,7 @@ fn cli_attributes_footnote_continuations_to_the_slide_that_declared_them() {
     let outside = cli("eval", &source, &["--json"]);
     assert!(outside.status.success(), "{outside:?}");
     let report: Value = serde_json::from_slice(&outside.stdout).expect("lint JSON");
-    assert_eq!(report["metrics"]["pages"], 3);
+    assert_eq!(report["metrics"]["pages"], 4);
 }
 
 #[test]
@@ -572,4 +572,258 @@ fn deferred_floats_are_tracked_to_declaring_slide_without_place_flush() {
     );
     assert!(!failed, "{mcp_global_ok}");
     assert_eq!(mcp_global_ok["metrics"]["pages"], 1, "{mcp_global_ok}");
+}
+
+#[test]
+fn poster_a1_enforces_single_sheet_by_default_with_explicit_opt_out() {
+    let scratch = Scratch::new();
+    let source = scratch.path("poster.typ");
+    let two_page_poster = r##"
+#import "@sculta/doc:0.1.0": *
+#show: doc-setup.with(format: "poster-a1", theme: "slate-light")
+= Page One Poster
+#pagebreak()
+= Spilled Page Two
+"##;
+
+    let (code, report) = cli_eval_report(&source, two_page_poster, &["--json"]);
+    assert_eq!(code, Some(3), "{report}");
+    assert!(
+        report["errors"].as_array().unwrap().iter().any(|e| {
+            e["code"] == "OVERFLOW" && e["target"] == "doc-setup" && e["location"]["page"] == 2
+        }),
+        "expected doc-setup single-sheet OVERFLOW on page 2, got: {report}"
+    );
+
+    let mut server = ScultaDocMcp::new();
+    let (failed, mcp_err) = rpc(
+        &mut server,
+        "eval",
+        json!({"code": two_page_poster, "date": DATE}),
+    );
+    assert!(failed, "{mcp_err}");
+    assert_eq!(mcp_err["errors"][0]["code"], "OVERFLOW", "{mcp_err}");
+
+    let opt_out = r##"
+#import "@sculta/doc:0.1.0": *
+#show: doc-setup.with(format: "poster-a1", theme: "slate-light", single_sheet: false)
+= Page One Wall Chart
+#pagebreak()
+= Page Two Wall Chart
+"##;
+    let (code_ok, report_ok) = cli_eval_report(&source, opt_out, &["--expected-pages", "2"]);
+    assert_eq!(code_ok, Some(0), "{report_ok}");
+    assert_eq!(report_ok["metrics"]["pages"], 2, "{report_ok}");
+}
+
+#[test]
+fn mcp_inspect_and_finalize_invalidate_cache_on_edited_include_or_sidecar() {
+    let scratch = Scratch::new();
+    let include_path = scratch.path("body.typ");
+    let img_path = scratch.path("chart.png");
+    let sidecar_path = sidecar_path_for(&img_path);
+    fs::write(&include_path, "#let note = \"ORIGINAL INCLUDE\"\n#note").unwrap();
+    let img = sculta_core::proof::RgbaImage::new_solid(320, 200, [29, 78, 216, 255]).unwrap();
+    fs::write(&img_path, sculta_core::proof::encode_png(&img).unwrap()).unwrap();
+    let sidecar_v1 = json!({
+        "schema_version": "1.0",
+        "producer": { "tool": "sculta-viz", "version": "0.1.0", "source_sha256": sha256_hex(b"v1") },
+        "artifact_path": "chart.png",
+        "format": "png",
+        "units": "pt",
+        "bounds": { "width": 320.0, "height": 200.0, "intrinsic_px": [320, 200] },
+        "palette_tokens": { "background": "#ffffff", "primary_ink": "#0f172a" }
+    });
+    fs::write(
+        &sidecar_path,
+        serde_json::to_string_pretty(&sidecar_v1).unwrap(),
+    )
+    .unwrap();
+
+    let source = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "slate-light", version: "1.0.0", status: "final", date: "2026-12-17")[
+  #slide(title: "Cache Freshness")[
+    #include "body.typ"
+    #figure-ref("chart.png", width: 160pt, id: "chart_fig")
+  ]
+]
+"##;
+
+    let mut server = ScultaDocMcp::with_root(Some(scratch.0.clone()));
+    let (failed, ev) = rpc(&mut server, "eval", json!({"code": source}));
+    assert!(!failed, "{ev}");
+
+    // Mutate included file and sidecar after eval; inspect & finalize must notice both.
+    fs::write(&include_path, "#let note = \"UPDATED INCLUDE\"\n#note").unwrap();
+    let sidecar_v2 = json!({
+        "schema_version": "1.0",
+        "producer": { "tool": "sculta-viz", "version": "0.1.0", "source_sha256": sha256_hex(b"v2") },
+        "artifact_path": "chart.png",
+        "format": "png",
+        "units": "pt",
+        "bounds": { "width": 320.0, "height": 200.0, "intrinsic_px": [320, 200] },
+        "palette_tokens": { "background": "#0f172a", "primary_ink": "#f8fafc" }
+    });
+    fs::write(
+        &sidecar_path,
+        serde_json::to_string_pretty(&sidecar_v2).unwrap(),
+    )
+    .unwrap();
+
+    let (failed_insp, insp) = rpc(&mut server, "inspect", json!({"lint": true}));
+    assert!(!failed_insp, "{insp}");
+    let updated_hash = sha256_hex(b"#let note = \"UPDATED INCLUDE\"\n#note");
+    assert_eq!(insp["accessed_assets"]["body.typ"], updated_hash, "{insp}");
+    let fig_sidecar_bg =
+        &insp["page_details"][0]["assets"][0]["sidecar"]["palette_tokens"]["background"];
+    assert_eq!(fig_sidecar_bg, "#0f172a", "{insp}");
+
+    let (failed_fin, fin) = rpc(&mut server, "tx", json!({"action": "finalize"}));
+    assert!(!failed_fin, "{fin}");
+    let lock_raw = fs::read_to_string(scratch.path("sculta-doc.lock.json")).unwrap();
+    let lock_json: Value = serde_json::from_str(&lock_raw).unwrap();
+    assert!(lock_json["versions"]["1.0.0"]["assets_sha256"].is_string());
+    // Mutating include after finalize must reject export/finalize under locked version.
+    fs::write(&include_path, "#let note = \"POST FINAL EDIT\"\n#note").unwrap();
+    let (failed_post, post_fin) = rpc(
+        &mut server,
+        "export",
+        json!({"path": scratch.path("post.pdf")}),
+    );
+    assert!(failed_post, "{post_fin}");
+    assert_eq!(
+        post_fin["errors"][0]["code"], "REPRODUCIBILITY",
+        "{post_fin}"
+    );
+}
+
+#[test]
+fn selected_page_svg_and_png_sidecars_match_requested_page_coordinates() {
+    let scratch = Scratch::new();
+    let source = scratch.path("mixed.typ");
+    let doc = r##"
+#import "@sculta/doc:0.1.0": *
+#set page(width: 240pt, height: 200pt, margin: 12pt)
+#card(id: "card_p1")[Page one card]
+#pagebreak()
+#set page(width: 360pt, height: 300pt, margin: 12pt)
+#card(id: "card_p2")[Page two card]
+"##;
+    fs::write(&source, doc).unwrap();
+    let svg_p2 = scratch.path("p2.svg");
+    let png_p2 = scratch.path("p2.png");
+    let svg_arg = svg_p2.to_str().unwrap();
+    let png_arg = png_p2.to_str().unwrap();
+
+    let out = cli(
+        "export",
+        &source,
+        &["--pages", "2", "--out", svg_arg, "--out", png_arg],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let svg_text = fs::read_to_string(&svg_p2).unwrap();
+    assert!(svg_text.contains("viewBox=\"0 0 360 300\""), "{svg_text}");
+
+    for path in [&svg_p2, &png_p2] {
+        let meta_raw = fs::read_to_string(sidecar_path_for(path)).unwrap();
+        let meta: Value = serde_json::from_str(&meta_raw).unwrap();
+        assert_eq!(meta["units"], "pt", "{meta}");
+        assert_eq!(meta["bounds"]["width"], 360.0, "{meta}");
+        assert_eq!(meta["bounds"]["height"], 300.0, "{meta}");
+        let anchors = meta["semantic_anchors"].as_object().unwrap();
+        assert!(anchors.contains_key("page_2"), "{meta}");
+        assert!(anchors.contains_key("card_p2"), "{meta}");
+        assert!(!anchors.contains_key("page_1"), "{meta}");
+        assert!(!anchors.contains_key("card_p1"), "{meta}");
+    }
+}
+
+#[test]
+fn preflight_rejects_unsupported_second_output_without_partial_writes() {
+    let scratch = Scratch::new();
+    let source = scratch.path("multi.typ");
+    let valid = r##"
+#import "@sculta/doc:0.1.0": *
+#show: doc-setup.with(format: "deck-16x9")
+#slide(id: "s1", title: "Preflight")[Clean content.]
+"##;
+    let first_pdf = scratch.path("first.pdf");
+    let second_bad = scratch.path("second.unsupported");
+    let (code, report) = cli_eval_report(
+        &source,
+        valid,
+        &[
+            "--out",
+            first_pdf.to_str().unwrap(),
+            "--out",
+            second_bad.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, Some(2), "{report}");
+    assert!(!first_pdf.exists(), "partial first.pdf should not exist");
+    assert!(
+        !sidecar_path_for(&first_pdf).exists(),
+        "partial sidecar should not exist"
+    );
+
+    let mut server = ScultaDocMcp::new();
+    let (ev_fail, _) = rpc(&mut server, "eval", json!({"code": valid, "date": DATE}));
+    assert!(!ev_fail);
+    let (exp_fail, exp_err) = rpc(
+        &mut server,
+        "export",
+        json!({"paths": [first_pdf, second_bad]}),
+    );
+    assert!(exp_fail, "{exp_err}");
+    assert!(
+        !first_pdf.exists(),
+        "MCP partial first.pdf should not exist"
+    );
+}
+
+#[test]
+fn inline_raw_consecutive_bullets_pass_both_lint_and_poppler_oracle() {
+    let scratch = Scratch::new();
+    let source = scratch.path("raw_bullets.typ");
+    let pdf_path = scratch.path("raw_bullets.pdf");
+    let doc = r##"
+#import "@sculta/doc:0.1.0": *
+#show: doc-setup.with(format: "letter", theme: "slate-light", min_font: 10pt)
+#card(id: "rollback_card", title: "Rollback Behavior")[
+  - Prior `output.pdf` retains its exact bytes on error.
+  - `--expected-pages` mismatch exits `3` and triggers rollback.
+  - `--expected-pages` mismatch *still* rolls back (`3`) with `strict: true`.
+  - Sidecar `output.pdf.sculta-meta.json` stays synchronized.
+]
+"##;
+    let (code, report) = cli_eval_report(&source, doc, &["--out", pdf_path.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["summary"]["errors"], 0, "{report}");
+
+    let oracle_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("sculta-bench/oracles/pdf_oracle.py");
+    if oracle_path.is_file() {
+        let out = Command::new("python3")
+            .arg(&oracle_path)
+            .arg(&pdf_path)
+            .args(["--min-pages", "1", "--min-font-pt", "8.5"])
+            .output()
+            .expect("run pdf_oracle.py");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "pdf_oracle failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

@@ -17,7 +17,7 @@ use typst_layout::PagedDocument;
 use crate::TOOL_NAME;
 use crate::frame::{ExtractedDocument, extract_document};
 use crate::lint::{LintContext, lint_document_with_context};
-use crate::render::{ExportProvenance, write_export_with_provenance};
+use crate::render::{ExportProvenance, preflight_export_paths, write_export_with_provenance};
 use crate::world::{
     CompileOptions, compile_source_with_options, compute_assets_digest, current_utc_date,
     embedded_font_count, embedded_font_families, format_iso_date, parse_iso_date,
@@ -161,9 +161,47 @@ struct CompiledCache {
     assets_sha256: Option<String>,
     finalized: bool,
     accessed_assets: BTreeMap<String, String>,
+    accessed_sidecars: BTreeMap<String, Option<String>>,
 }
 
 impl CompiledCache {
+    fn dependencies_unchanged(&self) -> bool {
+        if self.accessed_assets.is_empty() {
+            return true;
+        }
+        let Some(root) = self.root_dir.as_deref() else {
+            return false;
+        };
+        for (rel, expected_hash) in &self.accessed_assets {
+            let Ok(abs) = resolve_contained_path(root, rel) else {
+                return false;
+            };
+            let Ok(bytes) = std::fs::read(&abs) else {
+                return false;
+            };
+            if sha256_hex(&bytes) != *expected_hash {
+                return false;
+            }
+        }
+        for (rel, expected_sidecar_hash) in &self.accessed_sidecars {
+            let Ok(abs) = resolve_contained_path(root, rel) else {
+                return false;
+            };
+            let sidecar_path = sidecar_path_for(&abs);
+            let actual_hash = if sidecar_path.exists() {
+                match std::fs::read(&sidecar_path) {
+                    Ok(bytes) => Some(sha256_hex(&bytes)),
+                    Err(_) => return false,
+                }
+            } else {
+                None
+            };
+            if actual_hash != *expected_sidecar_hash {
+                return false;
+            }
+        }
+        true
+    }
     fn lint(&self, lock_file: &VersionLockFile, strict: bool) -> LintReport {
         let context = LintContext {
             root_dir: self.root_dir.as_deref(),
@@ -316,6 +354,8 @@ impl DocSession {
         let resolved_date = format_iso_date(compiled.resolved_date);
         let source_sha256 = sha256_hex(state.source.as_bytes());
         let assets_sha256 = compute_assets_digest(&compiled.accessed_assets);
+        let accessed_sidecars =
+            collect_accessed_sidecars(state.root_dir.as_deref(), &compiled.accessed_assets);
         let finalized = locked_entry.is_some();
 
         Ok(CompiledCache {
@@ -332,6 +372,7 @@ impl DocSession {
             assets_sha256,
             finalized,
             accessed_assets: compiled.accessed_assets,
+            accessed_sidecars,
         })
     }
 
@@ -412,6 +453,22 @@ impl DocSession {
                     resolved_date: &cache_entry.resolved_date,
                     finalized: cache_entry.finalized,
                 };
+
+                if !req.out.is_empty()
+                    && let Err(err) = preflight_export_paths(
+                        &cache_entry.document,
+                        &req.out,
+                        req.pages.as_deref(),
+                    )
+                {
+                    self.cache = Some(cache_entry);
+                    return EvalOutcome {
+                        exit_code: ExitCode::CliIoError,
+                        json: export_io_error_json(err),
+                        written_paths,
+                        inline_pngs,
+                    };
+                }
 
                 for out_str in &req.out {
                     let out_path = PathBuf::from(out_str);
@@ -706,7 +763,7 @@ impl DocSession {
                 "pages": 0,
                 "embedded_fonts": embedded_font_count(),
                 "embedded_font_families": embedded_font_families(),
-                "hint": "No active document evaluated yet; call eval(code=...) or inspect(topic=\"primitives\")."
+                "hint": "No active document evaluated yet; call eval(code=...) or inspect(topic=\"recipes\")."
             }));
         }
 
@@ -942,6 +999,14 @@ impl DocSession {
             });
         }
 
+        if let Err(err) = preflight_export_paths(&cache.document, &req.paths, req.pages.as_deref())
+        {
+            return Err(ExportError {
+                exit_code: ExitCode::CliIoError,
+                json: export_io_error_json(err),
+            });
+        }
+
         let prov = ExportProvenance {
             source_sha256: &cache.source_sha256,
             resolved_date: &cache.resolved_date,
@@ -1005,6 +1070,7 @@ impl DocSession {
                     || c.lock_path != state.lock_path
                     || c.date_override != state.date_override
                     || c.finalized != expected_finalized
+                    || !c.dependencies_unchanged()
             }
             None => true,
         };
@@ -1019,6 +1085,29 @@ impl DocSession {
             .as_ref()
             .ok_or_else(|| String::from("compiled document cache unavailable"))
     }
+}
+
+fn collect_accessed_sidecars(
+    root_dir: Option<&Path>,
+    accessed_assets: &BTreeMap<String, String>,
+) -> BTreeMap<String, Option<String>> {
+    let mut out = BTreeMap::new();
+    let Some(root) = root_dir else {
+        return out;
+    };
+    for rel in accessed_assets.keys() {
+        let Ok(abs) = resolve_contained_path(root, rel) else {
+            continue;
+        };
+        let sidecar = sidecar_path_for(&abs);
+        let hash = if sidecar.exists() {
+            std::fs::read(&sidecar).ok().map(|b| sha256_hex(&b))
+        } else {
+            None
+        };
+        out.insert(rel.clone(), hash);
+    }
+    out
 }
 
 fn compile_error_json(errors: Vec<String>, strict: bool) -> Value {
@@ -1090,24 +1179,55 @@ fn round_1(val: f64) -> f64 {
     (val * 10.0).round() / 10.0
 }
 
-fn topic_reference(topic: &str) -> Value {
+/// Returns concise lazy reference JSON for `@sculta/doc` topics (`recipes`, `primitives`,
+/// `themes`, `layouts`, `lints`, `sidecars`, `versioning`).
+#[must_use]
+pub fn topic_reference(topic: &str) -> Value {
     match topic {
+        "recipes" => json!({
+            "topic": "recipes",
+            "workflow": "Write full doc once -> eval(code: ..., out: [\"output.pdf\", \"proof_grid.png\"], pages: \"grid\", strict: true). View proof_grid.png once; fix any lint error and re-run.",
+            "gotchas": [
+                "In markup ([...]), write \\$2.4M (single backslash); in quoted strings (\"...\"), write plain \"$2.4M\" with no backslash.",
+                "Prefer #cols(widths: (45fr, 55fr))[left][right] (percentage ratios like (45%, 55%) are auto-normalized to fr).",
+                "One #slide owns exactly 1 physical page; split dense slides rather than shrinking fonts below floor.",
+                "poster-a1 enforces single_sheet: true by default (opt out with single_sheet: false).",
+                "Prefer #bar-chart, #timeline, #badge, #table-clean(variant: \"minimal\"), and #card(variant: \"flat\") over hand-drawn boxes.",
+                "On dark themes (slate-dark, midnight-dark), prefer *_dark.svg assets or #figure-ref(..., frame: true)."
+            ],
+            "budgets_usable_pt": {
+                "deck-16x9": "888 x 365pt body (safe_margin 36pt, body 13pt, title 26pt, floor 11pt, 22pt footer reserved, ~4-5 bullets/card)",
+                "deck-4x3": "728 x 448pt body (safe_margin 36pt, body 13pt, title 24pt, floor 11pt)",
+                "letter": "516 x 696pt body (safe_margin 48pt, body 10pt, floor 8.5pt)",
+                "a4": "499 x 746pt body (safe_margin 48pt, body 10pt, floor 8.5pt)",
+                "poster-a1": "1571 x 2271pt body (safe_margin 56pt, body 19pt, floor 14pt)"
+            },
+            "skeletons": {
+                "deck-16x9": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format: \"deck-16x9\", theme: \"slate-light\", footer: \"Deck Title\")[\n  #cover-slide(kicker: \"Topic\", title: \"Main Title\", subtitle: \"One-line thesis\", meta: \"Team\")\n  #slide(kicker: \"Data\", title: \"Key Results\")[\n    #cols(gutter: 18pt, widths: (42fr, 58fr))[\n      #stack(gap: 10pt)[#metric(\"4.2 ms\", label: \"Eval p50\", delta: \"214x\", tone: \"success\") #card(title: \"Takeaway\", variant: \"flat\", accent: \"accent\")[Concise point.]]\n    ][#bar-chart(title: \"Latency\", items: ((label: \"Sculta-Doc\", value: 4.2, display: \"4.2 ms\", tone: \"success\"), (label: \"Chrome\", value: 899, display: \"899 ms\", tone: \"danger\")))]\n  ]\n]",
+                "letter": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format: \"letter\", theme: \"editorial-light\")[\n  = Brief Title\n  #callout(tone: \"info\", title: \"Decision\")[Executive summary.]\n  #table-clean(headers: (\"Option\", \"Cost\", \"Status\"), rows: ((\"A\", \"\\$10k\", \"Approved\"),), align: (left, right, right))\n]",
+                "poster-a1": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format: \"poster-a1\", theme: \"slate-light\")[\n  #card(accent: \"accent\")[#text(size: 44pt, weight: \"bold\")[Poster Title]]\n  #v(24pt)\n  #cols(gutter: 28pt, widths: (32fr, 34fr, 34fr))[#card(title: \"1. Abstract\")[Summary]][#figure-ref(\"assets/arch_pipeline.svg\", width: 100%, caption: \"Pipeline\")][#card(title: \"2. Results\")[Key findings]]\n]"
+            }
+        }),
         "primitives" => json!({
             "topic": "primitives",
             "import": "#import \"@sculta/doc:0.1.0\": *",
             "primitives": [
-                "doc-setup(format: \"deck-16x9\"|\"deck-4x3\"|\"letter\"|\"a4\"|\"poster-a1\", theme: \"slate-light\"|\"slate-dark\", min_font: 11pt, safe_margin: 36pt, font: auto, version: none, status: \"draft\"|\"final\", date: none)[body]",
-                "slide(title:, kicker:, id:)[body]",
-                "section-page(title:, subtitle:, id:)",
-                "cols(gutter: 18pt, widths: auto)[...]",
-                "grid(columns: 2, gutter: 14pt)[...]",
-                "stack(gap: 12pt)[...]",
-                "card(title:, density: \"normal\"|\"compact\", height: auto, id:)[body]",
-                "metric(value, label:, id:)",
+                "doc-setup(format: \"deck-16x9\"|\"deck-4x3\"|\"letter\"|\"a4\"|\"poster-a1\", theme: \"slate-light\"|\"slate-dark\"|\"editorial-light\"|\"midnight-dark\", min_font: auto, body_font: auto, safe_margin: auto, font: auto, version: none, status: \"draft\"|\"final\", date: none, single_sheet: auto, footer: none)[body]",
+                "cover-slide(title:, subtitle:, kicker:, meta:, tag:, id:)",
+                "slide(title:, kicker:, subtitle:, footer: auto, page-num: true, id:)[body]",
+                "section-page(title:, subtitle:, kicker:, id:)",
+                "cols(gutter: 18pt, widths: auto, id:)[...]",
+                "grid(columns: 2, gutter: 14pt, row-gutter: 14pt, id:)[...]",
+                "stack(gap: 12pt, dir: ttb, id:)[...]",
+                "card(title:, density: \"normal\"|\"compact\", height: auto, accent: none, variant: \"panel\"|\"flat\", id:)[body]",
+                "metric(value, label:, delta: none, tone: \"accent\", id:)",
+                "badge(label, tone: \"accent\"|\"success\"|\"warn\"|\"danger\"|\"neutral\", id:)",
+                "bar-chart(items: ((label:, value:, display:, pct:, tone:),), title:, unit:, max-val: auto, id:)",
+                "timeline(items: ((date:, title:, detail:, tone:),), id:)",
                 "callout(tone: \"info\"|\"warn\"|\"danger\"|\"success\", title:, id:)[body]",
-                "comparison(left-title:, right-title:)[left][right]",
-                "table-clean(columns: auto, headers: (), rows: (), id:)",
-                "figure-ref(path, caption:, fit: \"contain\", width: 100%, id:)"
+                "comparison(left-title:, right-title:, id:)[left][right]",
+                "table-clean(columns: auto, headers: (), rows: (), align: auto, variant: \"minimal\"|\"boxed\", id:)",
+                "figure-ref(path, caption:, fit: \"contain\", width: 100%, height: auto, frame: false, id:)"
             ]
         }),
         "themes" => json!({
@@ -1118,28 +1238,30 @@ fn topic_reference(topic: &str) -> Value {
                 "mono": "JetBrains Mono"
             },
             "themes": {
-                "slate-light": { "bg": "#f8fafc", "surface": "#ffffff", "ink": "#0f172a", "accent": "#1d4ed8" },
-                "slate-dark": { "bg": "#0f172a", "surface": "#1e293b", "ink": "#f8fafc", "accent": "#60a5fa" }
+                "slate-light": { "bg": "#f8fafc", "surface": "#ffffff", "ink": "#0f172a", "accent": "#1d4ed8", "accent_2": "#0f766e" },
+                "slate-dark": { "bg": "#0f172a", "surface": "#1e293b", "ink": "#f8fafc", "accent": "#60a5fa", "accent_2": "#2dd4bf" },
+                "editorial-light": { "bg": "#faf8f5", "surface": "#ffffff", "ink": "#1c1917", "accent": "#3730a3", "accent_2": "#9a3412" },
+                "midnight-dark": { "bg": "#0b1120", "surface": "#151f32", "ink": "#f1f5f9", "accent": "#38bdf8", "accent_2": "#34d399" }
             }
         }),
         "layouts" => json!({
             "topic": "layouts",
             "formats": {
-                "deck-16x9": "960pt x 540pt",
-                "deck-4x3": "800pt x 600pt",
-                "letter": "612pt x 792pt",
-                "a4": "595.28pt x 841.89pt",
-                "poster-a1": "1683.78pt x 2383.94pt"
+                "deck-16x9": "960x540pt (margin 36pt, body 13pt, floor 11pt)",
+                "deck-4x3": "800x600pt (margin 36pt, body 13pt, floor 11pt)",
+                "letter": "612x792pt (margin 48pt, body 10pt, floor 8.5pt)",
+                "a4": "595.28x841.89pt (margin 48pt, body 10pt, floor 8.5pt)",
+                "poster-a1": "1683.78x2383.94pt (margin 56pt, body 19pt, floor 14pt, single_sheet: true)"
             }
         }),
         "lints" => json!({
             "topic": "lints",
             "checks": {
-                "OVERFLOW": "Error if text/image/shape exceeds page trim, safe margin, or owning container bounds by > 0.5pt.",
+                "OVERFLOW": "Error if text/image/shape exceeds page trim, safe margin, or owning container by > 0.5pt, or if a #slide/single-sheet poster spills past 1 physical page.",
                 "COLLISION": "Error if non-nested text-text, text-image, or text-stroke intersections exceed 1.0pt^2.",
                 "CONTRAST": "Error if WCAG 2.1 contrast falls below 4.5:1 (3.0:1 large/bold). Fast vector check on solid fills; lazy background raster 10th-percentile sampling over gradients, images, and partial overlaps.",
-                "TYPOGRAPHY": "Warning below format font floor (11pt deck, 8.5pt letter/a4, 14pt poster-a1), < 18% whitespace, or empty trailing page; error < 6pt.",
-                "ALIGNMENT": "Warning if sibling containers on the same page exhibit 1.0..5.0pt horizontal/vertical edge jitter.",
+                "TYPOGRAPHY": "Warning below format font floor (11pt deck, 8.5pt letter/a4, 14pt poster-a1), < 18% whitespace, empty trailing page, or literal \\$ escape before digits; error < 6pt.",
+                "ALIGNMENT": "Warning if same-width stacked or side-by-side sibling containers exhibit 1.0..5.0pt edge jitter.",
                 "ASSET_INTEGRITY": "Error on aspect distortion > 2%, effective DPI < 48, malformed .sculta-meta.json, or root escape; warning on low DPI or theme clash.",
                 "REPRODUCIBILITY": "Error if status=\"final\" lacks version/date or if a finalized version's source/assets mutated without a version bump."
             }
@@ -1148,7 +1270,7 @@ fn topic_reference(topic: &str) -> Value {
             "topic": "sidecars",
             "schema_version": sculta_core::meta::SCHEMA_VERSION,
             "suffix": sculta_core::meta::SIDECAR_SUFFIX,
-            "behavior": "Option A cross-tool handoff: #figure-ref inspects <asset>.sculta-meta.json for bounds, intrinsic_px, and palette_tokens; exports emit <artifact>.sculta-meta.json with document_version provenance."
+            "behavior": "Option A cross-tool handoff: #figure-ref inspects <asset>.sculta-meta.json for bounds, intrinsic_px, and palette_tokens; exports emit <artifact>.sculta-meta.json with document_version provenance and selected-page coordinates."
         }),
         "versioning" => json!({
             "topic": "versioning",
@@ -1160,7 +1282,7 @@ fn topic_reference(topic: &str) -> Value {
         }),
         other => json!({
             "ok": false,
-            "error": format!("unknown topic `{other}`; expected primitives, themes, layouts, lints, sidecars, or versioning")
+            "error": format!("unknown topic `{other}`; expected recipes, primitives, themes, layouts, lints, sidecars, or versioning")
         }),
     }
 }

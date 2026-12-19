@@ -80,7 +80,7 @@ impl McpBackend for ScultaDocMcp {
                         "target": { "type": "string" },
                         "topic": {
                             "type": "string",
-                            "enum": ["primitives", "themes", "layouts", "lints", "sidecars", "versioning"]
+                            "enum": ["recipes", "primitives", "themes", "layouts", "lints", "sidecars", "versioning"]
                         }
                     }
                 }),

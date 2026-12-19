@@ -32,6 +32,8 @@ pub struct DocConfigMeta {
     pub status: String,
     /// Pinned ISO date (`YYYY-MM-DD`) declared in `#doc-setup`, if any.
     pub date: Option<String>,
+    /// True when the document promises to fit on a single physical sheet (default for `poster-a1`).
+    pub single_sheet: bool,
 }
 
 impl Default for DocConfigMeta {
@@ -44,6 +46,7 @@ impl Default for DocConfigMeta {
             version: None,
             status: String::from("draft"),
             date: None,
+            single_sheet: false,
         }
     }
 }
@@ -880,6 +883,9 @@ fn apply_doc_config_dict(dict: &Dict, config: &mut DocConfigMeta) {
     }
     if let Some(date) = dict_str(dict, "date").filter(|s| !s.trim().is_empty()) {
         config.date = Some(date);
+    }
+    if let Some(single_sheet) = dict_bool(dict, "single_sheet") {
+        config.single_sheet = single_sheet;
     }
 }
 

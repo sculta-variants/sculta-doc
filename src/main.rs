@@ -12,7 +12,9 @@ use sculta_core::proof::DEFAULT_PROOF_SIZE_PX;
 use sculta_doc::TOOL_NAME;
 use sculta_doc::bench::{BenchOptions, run_bench};
 use sculta_doc::mcp::ScultaDocMcp;
-use sculta_doc::session::{DocSession, DocState, EvalRequest, ExportRequest, InspectRequest};
+use sculta_doc::session::{
+    DocSession, DocState, EvalRequest, ExportRequest, InspectRequest, topic_reference,
+};
 
 #[derive(Parser)]
 #[command(
@@ -145,6 +147,15 @@ enum Commands {
         /// Workspace root directory for local .typ includes, assets, and lockfile (or SCULTA_DOC_ROOT env)
         #[arg(long, value_name = "DIR")]
         root: Option<PathBuf>,
+    },
+    /// Print concise @sculta/doc authoring spec and copy-ready recipes
+    Spec {
+        /// Reference topic (recipes|primitives|themes|layouts|lints|sidecars|versioning)
+        #[arg(long)]
+        topic: Option<String>,
+        /// Emit pretty JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Run Gate benchmark suite paired with an independent external oracle
     Bench {
@@ -463,6 +474,19 @@ fn run() -> ExitCode {
             if let Err(err) = serve_stdio(&mut server) {
                 eprintln!("{TOOL_NAME} mcp I/O error: {err}");
                 return ExitCode::CliIoError;
+            }
+            ExitCode::Success
+        }
+        Commands::Spec { topic, json } => {
+            let val = topic_reference(topic.as_deref().unwrap_or("recipes"));
+            if val.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+                eprintln!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                return ExitCode::CliIoError;
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else {
+                println!("{}", serde_json::to_string(&val).unwrap_or_default());
             }
             ExitCode::Success
         }
