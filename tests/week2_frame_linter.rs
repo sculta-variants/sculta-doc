@@ -821,7 +821,7 @@ fn recipes_skeletons_all_compile_cleanly() {
     let recipes = sculta_doc::session::topic_reference("recipes");
     let skeletons = recipes["skeletons"].as_object().unwrap();
     let mut session = DocSession::new();
-    for key in ["deck-16x9", "letter"] {
+    for key in ["deck-16x9", "letter", "poster-a1"] {
         let code = skeletons[key].as_str().unwrap();
         let res = session.eval(EvalRequest {
             code: String::from(code),
@@ -944,14 +944,35 @@ fn letter_a4_slides_cover_overflow_orphan_and_raw_edge_cases() {
         r.json
     );
 
-    // Blocker 3: deck-16x9 #cover-slide with oversized subtitle fails OVERFLOW (footer not hidden).
+    // 220pt subtitle on 2-column deck-16x9 #cover-slide fits cleanly with footer reserved.
+    let cover_fits = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", footer: "Deck")[
+  #cover-slide(
+    kicker: "Deck",
+    title: "Tall Cover",
+    subtitle: block(height: 220pt)[Tall subtitle block fitting cleanly],
+    highlights: ("A", "B"),
+    meta: "Team",
+  )
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: String::from(cover_fits),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::Success, "{}", r.json);
+    assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+    assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+
+    // 360pt subtitle on 2-column deck-16x9 #cover-slide overflows onto page 2 and fails OVERFLOW.
     let cover_overflow = r##"
 #import "@sculta/doc:0.1.0": *
 #doc-setup(format: "deck-16x9", footer: "Deck")[
   #cover-slide(
     kicker: "Deck",
     title: "Tall Cover",
-    subtitle: block(height: 220pt)[Oversized subtitle block],
+    subtitle: block(height: 360pt)[Oversized subtitle block],
     highlights: ("A", "B"),
     meta: "Team",
   )
@@ -1036,4 +1057,759 @@ fn letter_a4_slides_cover_overflow_orphan_and_raw_edge_cases() {
     assert_eq!(r.exit_code, ExitCode::Success, "{}", r.json);
     assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
     assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+}
+
+#[test]
+fn stage_1_5_2_deck_footer_reserved_without_stroke_collision() {
+    let mut session = DocSession::new();
+
+    // 355pt body fits cleanly above the reserved footer band.
+    let fits = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", footer: "Reserved Footer")[
+  #slide(kicker: "Deck", title: "Full Height Body")[
+    #block(width: 100%, height: 355pt)[#place(bottom + left)[Bottom body text]]
+  ]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: String::from(fits),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::Success, "{}", r.json);
+    assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+    assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+
+    // 385pt+ flowing body spills onto page 2 with OVERFLOW (~pt hint) and zero COLLISION against footer rule.
+    let spills = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", footer: "Reserved Footer")[
+  #slide(kicker: "Deck", title: "Overflowing Body")[
+    #card(height: 320pt)[Main body]
+    #v(12pt)
+    #card(height: 80pt)[Spilling body text]
+  ]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: String::from(spills),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::StrictLintFailure, "{}", r.json);
+    let errors = r.json["errors"].as_array().unwrap();
+    assert!(
+        errors.iter().any(|e| {
+            e["code"] == "OVERFLOW" && e["hint"].as_str().unwrap_or("").contains("pt")
+        }),
+        "expected OVERFLOW with ~pt hint, got: {}",
+        r.json
+    );
+    assert!(
+        !errors.iter().any(|e| e["code"] == "COLLISION"),
+        "expected zero COLLISION errors against footer rule, got: {}",
+        r.json
+    );
+}
+
+#[test]
+fn stage_1_5_2_visual_craft_primitives_pass_all_four_themes() {
+    for theme in [
+        "slate-light",
+        "slate-dark",
+        "editorial-light",
+        "midnight-dark",
+    ] {
+        let deck = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "{theme}", footer: "Stage 1.5.2")[
+  #cover-slide(
+    kicker: "Seed Deck",
+    tag: "v1.5.2",
+    title: "Executive Design System",
+    subtitle: "Full-canvas cover with structured highlights and reserved footers.",
+    meta: "Sculta Team",
+    highlights: (
+      (value: "207x", label: "Faster warm render vs Chrome"),
+      (value: "20/20", label: "Independent oracle pass"),
+      (value: "0 ML", label: "Deterministic Frame lint"),
+    ),
+  )
+  #cover-slide(
+    kicker: "Aside Cover",
+    title: "Custom Right Column",
+    subtitle: "Supports custom aside content alongside compact chips.",
+    highlights: ("Fast", "Strict"),
+    aside: card(variant: "hero", accent: "accent", title: "Key Metric")[
+      #metric("4.5 ms", label: "Warm eval p50", delta: "207x faster", variant: "hero")
+    ],
+  )
+  #slide(kicker: "Comparison", title: "Highlighted Column & Hero Anchor")[
+    #cols(gutter: 18pt, widths: (42fr, 58fr))[
+      #stack(gap: 10pt)[
+        #metric("$3.5M", label: "Seed ask", delta: "24 mo runway", variant: "hero")
+        #callout(variant: "hero", title: "Why Now")[Zero-ML closed-world checks stop layout bugs before export.]
+      ]
+    ][
+      #stack(gap: 10pt)[
+        #table-clean(
+          headers: ("Capability", "Sculta-Doc", "Chrome"),
+          rows: (
+            ("Latency", "4.5 ms", "926 ms"),
+            ("Oracle", "20/20", "20/20"),
+            ("Lint", "7 rules", "None"),
+          ),
+          align: (left, right, right),
+          highlight-col: 1,
+        )
+        #timeline(items: (
+          (date: "Q1", title: "Core", detail: "4-tool MCP", tone: "accent"),
+          (date: "Q2", title: "Lint", detail: "Frame checks", tone: "accent_2"),
+          (date: "Q3", title: "Craft", detail: "Hero primitives", tone: "success"),
+          (date: "Q4", title: "Scale", detail: "Stage 2 suite", tone: "accent"),
+        ))
+      ]
+    ]
+  ]
+]
+"##
+        );
+        let mut session = DocSession::new();
+        let res = session.eval(EvalRequest {
+            code: deck,
+            strict: true,
+            ..EvalRequest::default()
+        });
+        assert_eq!(
+            res.exit_code,
+            ExitCode::Success,
+            "theme {theme} failed: {}",
+            res.json
+        );
+        assert_eq!(
+            res.json["summary"]["errors"], 0,
+            "theme {theme} errors: {}",
+            res.json
+        );
+        assert_eq!(
+            res.json["summary"]["warnings"], 0,
+            "theme {theme} warnings: {}",
+            res.json
+        );
+
+        let inspected = session.inspect(InspectRequest::default()).unwrap();
+        let p1_ws = inspected["page_details"][0]["whitespace_ratio"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            p1_ws >= 0.35,
+            "theme {theme} cover whitespace_ratio {p1_ws} < 0.35"
+        );
+        let p3_ws = inspected["page_details"][2]["whitespace_ratio"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            p3_ws >= 0.55,
+            "theme {theme} slide 3 whitespace_ratio {p3_ws} < 0.55 (accented card fill leaked into occupancy)"
+        );
+    }
+
+    // #doc-header on letter passes cleanly across light and editorial themes.
+    for theme in ["slate-light", "editorial-light"] {
+        let brief = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", theme: "{theme}", footer: "Technical RFC")[
+  #doc-header(
+    kicker: "RFC-001",
+    title: "Closed-World Layout Protocol",
+    subtitle: "Four tools, copy-on-write state, and deterministic exit codes.",
+    meta: "Draft · 2026",
+    tag: "v1.5.2",
+  )
+  == Overview
+  Body prose flows cleanly below the editorial header.
+  #table-clean(
+    headers: ("Code", "Meaning", "Action"),
+    rows: (("0", "Success", "Publish"), ("3", "Lint error", "Rollback")),
+    highlight-col: 1,
+  )
+]
+"##
+        );
+        let mut session = DocSession::new();
+        let res = session.eval(EvalRequest {
+            code: brief,
+            strict: true,
+            ..EvalRequest::default()
+        });
+        assert_eq!(
+            res.exit_code,
+            ExitCode::Success,
+            "brief {theme} failed: {}",
+            res.json
+        );
+        assert_eq!(
+            res.json["summary"]["errors"], 0,
+            "brief {theme} errors: {}",
+            res.json
+        );
+        assert_eq!(
+            res.json["summary"]["warnings"], 0,
+            "brief {theme} warnings: {}",
+            res.json
+        );
+    }
+}
+
+#[test]
+fn compile_errors_include_line_and_column_numbers() {
+    let bad = "#import \"@sculta/doc:0.1.0\": *\n\
+#doc-setup(format: \"deck-16x9\")[\n\
+  #slide(title: \"Bad\")[\n\
+    #table-clean(headers: (\"A\" \"B\"))\n\
+  ]\n\
+]\n";
+    let mut session = DocSession::new();
+    let res = session.eval(EvalRequest {
+        code: String::from(bad),
+        ..EvalRequest::default()
+    });
+    assert_eq!(res.exit_code, ExitCode::EvalError, "{}", res.json);
+    let errs = res.json["errors"].as_array().unwrap();
+    assert!(
+        errs.iter().any(|e| {
+            let s = e.as_str().unwrap_or("");
+            s.contains("line 4:") && s.contains("expected comma")
+        }),
+        "expected `line 4:` and `expected comma`, got: {}",
+        res.json
+    );
+}
+
+#[test]
+fn recipes_payload_fits_under_3400_bytes() {
+    let recipes = sculta_doc::session::topic_reference("recipes");
+    let raw = serde_json::to_string(&recipes).unwrap();
+    assert!(
+        raw.len() <= 3400,
+        "recipes JSON too large: {} bytes (max 3400)",
+        raw.len()
+    );
+}
+
+#[test]
+fn stage_1_5_2_review_regressions_all_fixed() {
+    let mut session = DocSession::new();
+
+    // 1. poster-a1 #slide preserves footer; portrait #cover-slide renders aside; numeric/content highlights work.
+    let poster_doc = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "poster-a1")[
+  #slide(title: "Title", footer: "MYFOOTER")[Body text on poster.]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: String::from(poster_doc),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::Success, "{}", r.json);
+    assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+    assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+    let tmp = std::env::temp_dir().join("sculta_doc_v152_review_regs");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let poster_pdf = tmp.join("poster.pdf");
+    let r_exp = session.eval(EvalRequest {
+        code: String::from(poster_doc),
+        out: vec![poster_pdf.display().to_string()],
+        ..EvalRequest::default()
+    });
+    assert_eq!(r_exp.exit_code, ExitCode::Success, "{}", r_exp.json);
+    let txt = Command::new("pdftotext")
+        .arg(&poster_pdf)
+        .arg("-")
+        .output()
+        .expect("pdftotext");
+    assert!(
+        String::from_utf8_lossy(&txt.stdout).contains("MYFOOTER"),
+        "expected MYFOOTER in poster PDF text"
+    );
+
+    let portrait_aside = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter")[
+  #cover-slide(title: "Portrait Aside", aside: card(title: "Note")[PORTRAIT_ASIDE_TOKEN])
+]
+"##;
+    let aside_pdf = tmp.join("aside.pdf");
+    let r = session.eval(EvalRequest {
+        code: String::from(portrait_aside),
+        out: vec![aside_pdf.display().to_string()],
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::Success, "{}", r.json);
+    assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+    let txt = Command::new("pdftotext")
+        .arg(&aside_pdf)
+        .arg("-")
+        .output()
+        .expect("pdftotext");
+    assert!(
+        String::from_utf8_lossy(&txt.stdout).contains("PORTRAIT_ASIDE_TOKEN"),
+        "expected aside token in portrait cover PDF text"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    for hl in [
+        "highlights: 42",
+        "highlights: ((value: [*x*], label: \"L\"),)",
+    ] {
+        let doc = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #cover-slide(title: "Highlights", {hl})
+]
+"##
+        );
+        let r = session.eval(EvalRequest {
+            code: doc,
+            ..EvalRequest::default()
+        });
+        assert_eq!(r.exit_code, ExitCode::Success, "{hl}: {}", r.json);
+        assert_eq!(r.json["summary"]["errors"], 0, "{hl}: {}", r.json);
+        assert_eq!(r.json["summary"]["warnings"], 0, "{hl}: {}", r.json);
+    }
+
+    // 2. Accented / descender title collisions across poster-a1, deck-16x9, deck-4x3, letter.
+    let title_cases = [
+        r##"#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "poster-a1")[#slide(title: "gpyq", subtitle: "all lines")[x]]"##,
+        r##"#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[#slide(kicker: "Plan", title: "Énergie")[x]]"##,
+        r##"#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-4x3")[#slide(kicker: "Plan", title: "Énergie")[x]]"##,
+        r##"#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[#slide(title: "Typography", subtitle: "Über alles")[x]]"##,
+        r##"#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "poster-a1")[#doc-header(title: "gpyq")]"##,
+        r##"#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter")[#cover-slide(title: "Évaluation complète des systèmes typographiques avancés")]"##,
+    ];
+    for (idx, code) in title_cases.iter().enumerate() {
+        let r = session.eval(EvalRequest {
+            code: String::from(*code),
+            ..EvalRequest::default()
+        });
+        assert_eq!(r.exit_code, ExitCode::Success, "case {idx}: {}", r.json);
+        assert_eq!(r.json["summary"]["errors"], 0, "case {idx}: {}", r.json);
+        assert_eq!(r.json["summary"]["warnings"], 0, "case {idx}: {}", r.json);
+    }
+
+    // 3. Explicit short closing slide does not trigger orphan trailing-page warning.
+    let closing = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", footer: "Deck")[
+  #slide(title: "One")[Body content.]
+  #slide(title: "Thank you")[Questions?]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: String::from(closing),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::Success, "{}", r.json);
+    assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+    assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+
+    // 4. Long 2-line footer and cover meta grow upward without overflowing safe margin.
+    let long_footer = format!(
+        "{} {} {} {}",
+        "A".repeat(45),
+        "B".repeat(45),
+        "C".repeat(45),
+        "D".repeat(45)
+    );
+    let long_doc = format!(
+        r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #cover-slide(title: "Cover", meta: "{long_footer}")
+  #slide(title: "Slide", footer: "{long_footer}")[Body.]
+]
+"##
+    );
+    let r = session.eval(EvalRequest {
+        code: long_doc,
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::Success, "{}", r.json);
+    assert_eq!(r.json["summary"]["errors"], 0, "{}", r.json);
+    assert_eq!(r.json["summary"]["warnings"], 0, "{}", r.json);
+
+    // 5. table-clean backwards compatibility: flat rows, missing-comma row, table.hline, headerless highlight.
+    let table_cases = [
+        r##"#table-clean(headers: ("A", "B"), rows: ("1", "2", "3", "4"))"##,
+        r##"#table-clean(headers: ("A", "B"), rows: (("x", "y")))"##,
+        r##"#table-clean(headers: ("A", "B"), rows: (("1", "2"), table.hline(), ("3", "4")), highlight-col: 1)"##,
+        r##"#table-clean(columns: 2, rows: (("A", "B"), ("C", "D")), highlight-col: 1)"##,
+    ];
+    for theme in ["slate-light", "slate-dark"] {
+        for (idx, tbl) in table_cases.iter().enumerate() {
+            let doc = format!(
+                r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "{theme}")[
+  #slide(title: "Tables")[{tbl}]
+]
+"##
+            );
+            let r = session.eval(EvalRequest {
+                code: doc,
+                ..EvalRequest::default()
+            });
+            assert_eq!(
+                r.exit_code,
+                ExitCode::Success,
+                "{theme} table {idx}: {}",
+                r.json
+            );
+            assert_eq!(
+                r.json["summary"]["errors"], 0,
+                "{theme} table {idx}: {}",
+                r.json
+            );
+            assert_eq!(
+                r.json["summary"]["warnings"], 0,
+                "{theme} table {idx}: {}",
+                r.json
+            );
+        }
+    }
+
+    // 6. Hero containers with headings, bullets, nested tables, and metric(tone: "hero").
+    for theme in ["slate-light", "editorial-light", "slate-dark"] {
+        let hero_doc = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", theme: "{theme}")[
+  #card(variant: "hero")[
+    = H1
+    == H2
+    === H3
+    - Bullet item
+    #table-clean(headers: ("A", "B"), rows: (("1", "2"),))
+  ]
+  #v(8pt)
+  #callout(variant: "hero")[- Callout bullet]
+  #v(8pt)
+  #metric("10", label: "Metric", tone: "hero")
+]
+"##
+        );
+        let r = session.eval(EvalRequest {
+            code: hero_doc,
+            ..EvalRequest::default()
+        });
+        assert_eq!(r.exit_code, ExitCode::Success, "{theme}: {}", r.json);
+        assert_eq!(r.json["summary"]["errors"], 0, "{theme}: {}", r.json);
+        assert_eq!(r.json["summary"]["warnings"], 0, "{theme}: {}", r.json);
+    }
+
+    // 7. Stdlib context errors omit bare `lib.typ:` and guide users to `@sculta/doc:0.1.0`.
+    let bad_metric = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Bad Metric")[#metric(4.5)]
+]
+"##;
+    let r = session.eval(EvalRequest {
+        code: String::from(bad_metric),
+        ..EvalRequest::default()
+    });
+    assert_eq!(r.exit_code, ExitCode::EvalError, "{}", r.json);
+    let err_msg = r.json["errors"][0].as_str().unwrap_or("");
+    assert!(
+        !err_msg.starts_with("lib.typ:"),
+        "expected no bare lib.typ prefix, got: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("@sculta/doc:0.1.0"),
+        "expected @sculta/doc:0.1.0 guidance, got: {err_msg}"
+    );
+
+    // 8. Stage 1.5.2 Re-verify 2 B1: accented/descender cover-slide, section-page, and slide spacing.
+    let accent_bodies = [
+        r##"#cover-slide(kicker: "Intro", title: "Équipe", subtitle: "Über alles")"##,
+        r##"#cover-slide(tag: "v1", title: "Équipe", subtitle: "gpyq")"##,
+        r##"#cover-slide(title: "Équipe", highlights: ("A",))"##,
+        r##"#section-page(kicker: "Part 1", title: "Équipe", subtitle: "Über alles")"##,
+        r##"#slide(kicker: "Plan", title: "Égpyq", subtitle: "Über alles")[x]"##,
+    ];
+    for fmt in ["deck-16x9", "poster-a1"] {
+        for (idx, body) in accent_bodies.iter().enumerate() {
+            let doc = format!(
+                r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "{fmt}")[
+  {body}
+]
+"##
+            );
+            let r = session.eval(EvalRequest {
+                code: doc,
+                ..EvalRequest::default()
+            });
+            assert_eq!(
+                r.exit_code,
+                ExitCode::Success,
+                "{fmt} accent case {idx}: {}",
+                r.json
+            );
+            assert_eq!(
+                r.json["summary"]["errors"], 0,
+                "{fmt} accent case {idx}: {}",
+                r.json
+            );
+            assert_eq!(
+                r.json["summary"]["warnings"], 0,
+                "{fmt} accent case {idx}: {}",
+                r.json
+            );
+        }
+    }
+
+    // 9. Stage 1.5.2 Re-verify 2 B2: hero-nested doc-header, vertical timeline, and nested stack restoration.
+    for theme in [
+        "slate-light",
+        "editorial-light",
+        "slate-dark",
+        "midnight-dark",
+    ] {
+        let nested_hero = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", theme: "{theme}")[
+  #card(variant: "hero")[
+    #doc-header(kicker: "RFC", title: "Hero Header", subtitle: "Sub", tag: "v1")
+    #timeline(items: ((date: "2026", title: "Outer Hero Step", detail: "d"),))
+    #v(8pt)
+    #card(variant: "panel")[
+      #doc-header(kicker: "Inner", title: "Light Panel", subtitle: "Sub", tag: "v2")
+      #timeline(items: ((date: "2027", title: "Panel Step", detail: "d"),))
+    ]
+    #v(8pt)
+    #doc-header(kicker: "After", title: "Restored Hero", subtitle: "Sub", tag: "v3")
+    #timeline(items: ((date: "2028", title: "Restored Hero Step", detail: "d"),))
+  ]
+]
+"##
+        );
+        let r = session.eval(EvalRequest {
+            code: nested_hero,
+            ..EvalRequest::default()
+        });
+        assert_eq!(
+            r.exit_code,
+            ExitCode::Success,
+            "nested hero {theme}: {}",
+            r.json
+        );
+        assert_eq!(
+            r.json["summary"]["errors"], 0,
+            "nested hero {theme}: {}",
+            r.json
+        );
+        assert_eq!(
+            r.json["summary"]["warnings"], 0,
+            "nested hero {theme}: {}",
+            r.json
+        );
+    }
+
+    // 10. Stage 1.5.2 Re-verify 3 B3: #doc-header clears preceding paragraph/list descenders
+    // while collapsing leading `above: 1.2em` at the top of a page.
+    let doc_header_after_cases = [
+        (
+            "paragraph",
+            "jumps.",
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", theme: "slate-light")[
+  Preceding paragraph gpyq jumps.
+  #doc-header(kicker: "RFC", title: "Header after text")
+]
+"##,
+        ),
+        (
+            "list",
+            "item",
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", theme: "slate-light")[
+  - Bullet gpyq item
+  #doc-header(kicker: "RFC", title: "Header after list")
+]
+"##,
+        ),
+    ];
+    for (label, prev_needle, code) in doc_header_after_cases {
+        let r = session.eval(EvalRequest {
+            code: String::from(code),
+            ..EvalRequest::default()
+        });
+        assert_eq!(r.exit_code, ExitCode::Success, "{label}: {}", r.json);
+        assert_eq!(r.json["summary"]["errors"], 0, "{label}: {}", r.json);
+        assert_eq!(r.json["summary"]["warnings"], 0, "{label}: {}", r.json);
+
+        let compiled =
+            sculta_doc::world::compile_source(code, None).expect("compile doc-header case");
+        let extracted =
+            sculta_doc::frame::extract_document(&compiled.document, Some(&compiled.main_source));
+        let page = &extracted.pages[0];
+        let prev_text = page
+            .texts
+            .iter()
+            .find(|t| t.text.contains(prev_needle))
+            .unwrap_or_else(|| panic!("{label}: missing text containing '{prev_needle}'"));
+        let bar = page
+            .shapes
+            .iter()
+            .filter(|s| {
+                s.fill_rgba.is_some()
+                    && (s.bbox.y1 - s.bbox.y0) <= 2.5
+                    && (s.bbox.x1 - s.bbox.x0) > 200.0
+            })
+            .min_by(|a, b| a.bbox.y0.total_cmp(&b.bbox.y0))
+            .unwrap_or_else(|| panic!("{label}: missing doc-header 2pt top bar"));
+        assert!(
+            bar.bbox.y0 >= prev_text.bbox.y1 + 4.0,
+            "{label}: doc-header top bar y0 ({}) overlaps/crowds preceding text y1 ({})",
+            bar.bbox.y0,
+            prev_text.bbox.y1
+        );
+    }
+
+    let top_header = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", theme: "slate-light")[
+  #doc-header(kicker: "RFC", title: "Top Header")
+]
+"##;
+    let compiled =
+        sculta_doc::world::compile_source(top_header, None).expect("compile top doc-header");
+    let extracted =
+        sculta_doc::frame::extract_document(&compiled.document, Some(&compiled.main_source));
+    let top_bar = extracted.pages[0]
+        .shapes
+        .iter()
+        .filter(|s| {
+            s.fill_rgba.is_some()
+                && (s.bbox.y1 - s.bbox.y0) <= 2.5
+                && (s.bbox.x1 - s.bbox.x0) > 200.0
+        })
+        .min_by(|a, b| a.bbox.y0.total_cmp(&b.bbox.y0))
+        .expect("missing top doc-header 2pt bar");
+    assert!(
+        top_bar.bbox.y0 <= 49.0,
+        "expected leading above: 1.2em to collapse at page top (<= 49pt), got y0={}",
+        top_bar.bbox.y0
+    );
+
+    // 11. Stage 1.5.2 Re-verify 4: badge vertical padding clears the 96 dpi oracle's
+    // 3px halo across sub-pixel offsets for both hero and non-hero badges.
+    for theme in [
+        "slate-light",
+        "editorial-light",
+        "slate-dark",
+        "midnight-dark",
+    ] {
+        let sweep_doc = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", theme: "{theme}")[
+  #card(variant: "hero")[
+    #std.grid(
+      columns: (1fr, 1fr, 1fr),
+      column-gutter: 10pt,
+      row-gutter: 4pt,
+      ..range(24).map(i => [
+        #v(0.23pt * i)
+        #badge("Q" + str(i), tone: "hero")
+      ]),
+    )
+  ]
+  #v(8pt)
+  #std.grid(
+    columns: (1fr, 1fr, 1fr),
+    column-gutter: 10pt,
+    row-gutter: 4pt,
+    ..range(24).map(i => [
+      #v(0.23pt * i)
+      #badge("A" + str(i), tone: "accent")
+    ]),
+  )
+]
+"##
+        );
+        let r = session.eval(EvalRequest {
+            code: sweep_doc,
+            ..EvalRequest::default()
+        });
+        assert_eq!(
+            r.exit_code,
+            ExitCode::Success,
+            "badge sweep {theme}: {}",
+            r.json
+        );
+        assert_eq!(
+            r.json["summary"]["errors"], 0,
+            "badge sweep {theme}: {}",
+            r.json
+        );
+        assert_eq!(
+            r.json["summary"]["warnings"], 0,
+            "badge sweep {theme}: {}",
+            r.json
+        );
+    }
+
+    let single_hero_badge = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", theme: "slate-light")[
+  #card(variant: "hero")[
+    #badge("Q0", tone: "hero")
+  ]
+]
+"##;
+    let compiled = sculta_doc::world::compile_source(single_hero_badge, None)
+        .expect("compile single hero badge");
+    let extracted =
+        sculta_doc::frame::extract_document(&compiled.document, Some(&compiled.main_source));
+    let page = &extracted.pages[0];
+    let q0_text = page
+        .texts
+        .iter()
+        .find(|t| t.text.contains("Q0"))
+        .expect("missing Q0 text leaf");
+    let text_h = q0_text.bbox.y1 - q0_text.bbox.y0;
+    let pill = page
+        .shapes
+        .iter()
+        .filter(|s| {
+            s.bbox.x0 <= q0_text.bbox.x0
+                && s.bbox.x1 >= q0_text.bbox.x1
+                && s.bbox.y0 <= q0_text.bbox.y0
+                && s.bbox.y1 >= q0_text.bbox.y1
+                && (s.bbox.y1 - s.bbox.y0) < 30.0
+                && (s.bbox.x1 - s.bbox.x0) < 80.0
+        })
+        .min_by(|a, b| (a.bbox.y1 - a.bbox.y0).total_cmp(&(b.bbox.y1 - b.bbox.y0)))
+        .expect("missing Q0 pill shape enclosing text");
+    let pill_h = pill.bbox.y1 - pill.bbox.y0;
+    assert!(
+        pill_h >= text_h + 6.5,
+        "expected Q0 hero badge pill height ({pill_h:.2}pt) >= text height ({text_h:.2}pt) + 6.5pt (y: 4.5pt padding)"
+    );
 }

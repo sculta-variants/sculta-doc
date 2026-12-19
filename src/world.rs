@@ -2,7 +2,7 @@
 //! virtual `@sculta/doc:0.1.0` package loading, root-jailed local assets, and
 //! deterministic UTC date resolution.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use sculta_core::meta::sha256_hex;
 use typst::diag::{FileError, FileResult, SourceDiagnostic};
 use typst::foundations::{Bytes, Datetime, Duration};
-use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
+use typst::syntax::{DiagSpanKind, FileId, RootedPath, Source, VirtualPath, VirtualRoot};
 use typst::text::{Font, FontBook};
 use typst::utils::LazyHash;
 use typst::{Library, LibraryExt, World};
@@ -227,6 +227,7 @@ pub struct ScultaWorld {
     root_dir: Option<PathBuf>,
     today: Datetime,
     accessed_files: Mutex<BTreeMap<String, String>>,
+    source_cache: Mutex<HashMap<FileId, Source>>,
 }
 
 impl ScultaWorld {
@@ -255,6 +256,7 @@ impl ScultaWorld {
             root_dir: canonical_root,
             today: resolved_today,
             accessed_files: Mutex::new(BTreeMap::new()),
+            source_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -329,6 +331,11 @@ impl World for ScultaWorld {
                 other => Err(FileError::NotFound(PathBuf::from(other))),
             };
         }
+        if let Ok(guard) = self.source_cache.lock()
+            && let Some(cached) = guard.get(&id)
+        {
+            return Ok(cached.clone());
+        }
 
         let path = self.resolve_project_path(id)?;
         let text = fs::read_to_string(&path).map_err(|err| match err.kind() {
@@ -337,7 +344,11 @@ impl World for ScultaWorld {
             _ => FileError::Other(Some(typst::ecow::eco_format!("{err}"))),
         })?;
         self.record_accessed(id, text.as_bytes());
-        Ok(Source::new(id, text))
+        let source = Source::new(id, text);
+        if let Ok(mut guard) = self.source_cache.lock() {
+            guard.insert(id, source.clone());
+        }
+        Ok(source)
     }
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
@@ -371,12 +382,86 @@ impl World for ScultaWorld {
     }
 }
 
-fn format_diagnostic(diag: &SourceDiagnostic) -> String {
+fn cached_source_for(world: &ScultaWorld, id: FileId) -> Option<Source> {
+    if id == world.main_id {
+        return Some(world.main_source.clone());
+    }
+    if ScultaWorld::is_sculta_doc_package(id) {
+        return None;
+    }
+    world
+        .source_cache
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&id).cloned())
+}
+
+fn span_location_label(
+    world: &ScultaWorld,
+    span: impl Into<typst::syntax::DiagSpan>,
+) -> Option<String> {
+    let diag_span = span.into();
+    let (id, range) = match diag_span.get() {
+        DiagSpanKind::Detached => return None,
+        DiagSpanKind::Number { id, num, sub_range } => {
+            let source = cached_source_for(world, id)?;
+            let range = source.range(num, sub_range)?;
+            (id, range)
+        }
+        DiagSpanKind::Range { id, range } => (id, range),
+    };
+    let source = cached_source_for(world, id)?;
+    let lines = source.lines();
+    let line = lines.byte_to_line(range.start)? + 1;
+    let col = lines.byte_to_column(range.start).unwrap_or(0) + 1;
+    if id == world.main_id {
+        Some(format!("line {line}:{col}"))
+    } else {
+        let vpath = id.vpath().get_without_slash().trim_start_matches('/');
+        Some(format!("{vpath}:{line}:{col}"))
+    }
+}
+
+fn format_diagnostic(world: &ScultaWorld, diag: &SourceDiagnostic) -> String {
+    let is_stdlib = diag
+        .span
+        .id()
+        .is_some_and(ScultaWorld::is_sculta_doc_package);
+    let main_call_site = if diag.span.id() != Some(world.main_id) {
+        diag.trace
+            .iter()
+            .find(|t| t.span.id() == Some(world.main_id))
+            .and_then(|t| span_location_label(world, t.span))
+    } else {
+        None
+    };
+
+    let (loc_prefix, call_site) = if is_stdlib {
+        let suffix = match main_call_site {
+            Some(loc) => format!(" (called from {loc} via @sculta/doc:0.1.0)"),
+            None => {
+                String::from(" (inside @sculta/doc:0.1.0 primitive; check primitive arguments)")
+            }
+        };
+        (String::new(), suffix)
+    } else {
+        let prefix = span_location_label(world, diag.span)
+            .map(|loc| format!("{loc}: "))
+            .unwrap_or_default();
+        let suffix = main_call_site
+            .map(|loc| format!(" (called from {loc})"))
+            .unwrap_or_default();
+        (prefix, suffix)
+    };
     if diag.hints.is_empty() {
-        diag.message.to_string()
+        format!("{loc_prefix}{}{call_site}", diag.message)
     } else {
         let hints: Vec<&str> = diag.hints.iter().map(|h| h.v.as_str()).collect();
-        format!("{} (hint: {})", diag.message, hints.join("; "))
+        format!(
+            "{loc_prefix}{}{call_site} (hint: {})",
+            diag.message,
+            hints.join("; ")
+        )
     }
 }
 
@@ -400,16 +485,20 @@ pub fn compile_source_with_options(
     let start = Instant::now();
     let world = ScultaWorld::new(source, opts.root_dir, opts.today).map_err(|e| vec![e])?;
     let warned = typst::compile::<PagedDocument>(&world);
-    let warnings = warned.warnings.iter().map(format_diagnostic).collect();
+    let accessed_assets = world
+        .accessed_files
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let warnings = warned
+        .warnings
+        .iter()
+        .map(|d| format_diagnostic(&world, d))
+        .collect();
 
     match warned.output {
         Ok(document) => {
             let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let accessed_assets = world
-                .accessed_files
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
             Ok(CompileOutput {
                 document,
                 main_source: world.main_source,
@@ -419,6 +508,9 @@ pub fn compile_source_with_options(
                 accessed_assets,
             })
         }
-        Err(errors) => Err(errors.iter().map(format_diagnostic).collect()),
+        Err(errors) => Err(errors
+            .iter()
+            .map(|d| format_diagnostic(&world, d))
+            .collect()),
     }
 }

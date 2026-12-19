@@ -1186,28 +1186,25 @@ pub fn topic_reference(topic: &str) -> Value {
     match topic {
         "recipes" => json!({
             "topic": "recipes",
-            "workflow": "Write full doc once -> eval(code: ..., out: [\"output.pdf\", \"proof_grid.png\"], pages: \"grid\", strict: true). CLI `sculta-doc eval` is strict by default (--strict is accepted as a no-op). View proof_grid.png once; fix any lint error and re-run.",
-            "gotchas": [
-                "In markup ([...]), write \\$2.4M (single backslash); in quoted strings (\"...\"), write plain \"$2.4M\" with no backslash.",
-                "Prefer #cols(widths: (45fr, 55fr))[left][right] (percentage ratios like (45%, 55%) are auto-normalized to fr).",
-                "One #slide owns exactly 1 physical page; split dense slides rather than shrinking fonts below floor.",
-                "#cover-slide supports kicker, title, subtitle, meta, tag, and optional highlights: (\"Item 1\", \"Item 2\", \"Item 3\").",
-                "Pair tall figures with #metric + #card so columns fill evenly without empty lower bands.",
-                "poster-a1 enforces single_sheet: true by default (opt out with single_sheet: false).",
-                "Prefer #bar-chart, #timeline, #badge, #table-clean(variant: \"minimal\"), and #card(variant: \"flat\") over hand-drawn boxes.",
-                "On dark themes (slate-dark, midnight-dark), prefer *_dark.svg assets or #figure-ref(..., frame: true)."
+            "workflow": "Write full doc -> eval(out:[\"output.pdf\",\"proof_grid.png\"],pages:\"grid\"). CLI eval is strict (--strict is a no-op). View proof_grid.png once; if ok=true, pages match, and clean, stop. Use targeted edits, not rewrites.",
+            "quick_api": "Themes: slate-light, slate-dark, editorial-light, midnight-dark. Calls: doc-setup(format:,theme:,min_font:,body_font:,version:,status:,date:,footer:), doc-header(title:,subtitle:,kicker:,meta:,tag:), cover-slide(title:,subtitle:,kicker:,meta:,tag:,highlights:,aside:), slide(title:,kicker:,subtitle:,footer:), section-page(title:,subtitle:,kicker:), cols(gutter:,widths:), grid(columns:,gutter:), stack(gap:), card(title:,density:,accent:,variant:\"panel\"|\"flat\"|\"hero\"), metric(value,label:,delta:,tone:,variant:), badge(label,tone:), bar-chart(items:,title:), timeline(items:), callout(tone:,title:,variant:), comparison(left-title:,right-title:), table-clean(headers:,rows:,align:,variant:,highlight-col:), figure-ref(path,caption:,width:,frame:).",
+            "visual_craft": [
+                "Fill 75-85% of slide height; pair figures with #metric+#card so columns balance.",
+                "Use #cover-slide(highlights:...), #table-clean(highlight-col:1), and 1 variant:\"hero\" anchor per deck.",
+                "Start letter/a4 briefs with #doc-header(...) and flowing headings/tables.",
+                "Escape \\$ and \\<tag\\> in markup; plain \"$\" in quoted strings. Dark themes: *_dark.svg or frame:true."
             ],
             "budgets_usable_pt": {
-                "deck-16x9": "888 x 365pt body (safe_margin 36pt, body 13.5pt, title 27pt, floor 11pt, 22pt footer reserved, ~4-5 bullets/card)",
-                "deck-4x3": "728 x 448pt body (safe_margin 36pt, body 13.5pt, title 25pt, floor 11pt)",
-                "letter": "516 x 670pt body (safe_margin 48pt, body 10.5pt, floor 8.5pt, 26pt running footer reserved)",
-                "a4": "499 x 719pt body (safe_margin 48pt, body 10.5pt, floor 8.5pt, 26pt running footer reserved)",
-                "poster-a1": "1571 x 2271pt body (safe_margin 56pt, body 19pt, floor 14pt)"
+                "deck-16x9": "888x365pt (m36, b13.5, f11, footer 30.5)",
+                "deck-4x3": "728x425pt (m36, b13.5, f11, footer 30.5)",
+                "letter": "516x670pt (m48, b10.5, f8.5, footer 26)",
+                "a4": "499x719pt (m48, b10.5, f8.5, footer 26)",
+                "poster-a1": "1571x2271pt (m56, b19, f14, single_sheet)"
             },
             "skeletons": {
-                "deck-16x9": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format: \"deck-16x9\", theme: \"slate-light\", footer: \"Deck Title\")[\n  #cover-slide(kicker: \"Topic\", title: \"Main Title\", subtitle: \"One-line thesis\", meta: \"Team\", highlights: (\"200x faster\", \"20/20 oracle\", \"Zero-ML lint\"))\n  #slide(kicker: \"Data\", title: \"Key Results\")[\n    #cols(gutter: 18pt, widths: (42fr, 58fr))[\n      #stack(gap: 10pt)[#metric(\"4.8 ms\", label: \"Eval p50\", delta: \"200x\", tone: \"success\") #card(title: \"Takeaway\", variant: \"flat\", accent: \"accent\")[Concise point.]]\n    ][#bar-chart(title: \"Latency\", items: ((label: \"Sculta-Doc\", value: 4.8, display: \"4.8 ms\", tone: \"success\"), (label: \"Chrome\", value: 951, display: \"951 ms\", tone: \"danger\")))]\n  ]\n]",
-                "letter": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format: \"letter\", theme: \"editorial-light\", footer: \"Technical Brief\")[\n  = Brief Title\n  #callout(tone: \"info\", title: \"Decision\")[Executive summary.]\n  #table-clean(headers: (\"Option\", \"Cost\", \"Status\"), rows: ((\"A\", \"$10k\", \"Approved\"),), align: (left, right, right))\n]",
-                "poster-a1": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format: \"poster-a1\", theme: \"slate-light\")[\n  #card(accent: \"accent\")[#text(size: 44pt, weight: \"bold\")[Poster Title]]\n  #v(24pt)\n  #cols(gutter: 28pt, widths: (32fr, 34fr, 34fr))[#card(title: \"1. Abstract\")[Summary]][#figure-ref(\"assets/arch_pipeline.svg\", width: 100%, caption: \"Pipeline\")][#card(title: \"2. Results\")[Key findings]]\n]"
+                "deck-16x9": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format:\"deck-16x9\",theme:\"slate-light\",footer:\"Deck\")[\n  #cover-slide(kicker:\"Topic\",title:\"Main Title\",subtitle:\"Thesis\",meta:\"Team\",highlights:((value:\"207x\",label:\"Faster\"),(value:\"20/20\",label:\"Oracle\")))\n  #slide(kicker:\"Data\",title:\"Results\")[\n    #cols(gutter:18pt,widths:(38fr,62fr))[#metric(\"4.5 ms\",label:\"Eval p50\",delta:\"207x\",variant:\"hero\")][#table-clean(headers:(\"Metric\",\"Sculta\",\"Chrome\"),rows:((\"p50\",\"4.5 ms\",\"926 ms\"),),align:(left,right,right),highlight-col:1)]\n  ]\n]",
+                "letter": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format:\"letter\",theme:\"editorial-light\",footer:\"Brief\")[\n  #doc-header(kicker:\"RFC-001\",title:\"Brief Title\",subtitle:\"Scope.\",meta:\"Draft\",tag:\"v1.0\")\n  #callout(tone:\"info\",title:\"Decision\")[Summary.]\n  == Options\n  #table-clean(headers:(\"Item\",\"Plan\",\"Base\"),rows:((\"Cost\",\"$10k\",\"$24k\"),),align:(left,right,right),highlight-col:1)\n]",
+                "poster-a1": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format:\"poster-a1\",theme:\"slate-light\")[\n  #card(variant:\"hero\",accent:\"accent\")[#text(size:44pt,weight:\"bold\")[Poster Title]]\n  #v(24pt)\n  #cols(gutter:28pt,widths:(32fr,34fr,34fr))[#card(title:\"Abstract\")[Summary]][#bar-chart(title:\"Latency\",items:((label:\"Sculta\",value:4.9,display:\"4.9 ms\",tone:\"success\"),(label:\"Chrome\",value:926,display:\"926 ms\",tone:\"danger\")))][#card(title:\"Results\")[Findings]]\n]"
             }
         }),
         "primitives" => json!({
@@ -1215,20 +1212,21 @@ pub fn topic_reference(topic: &str) -> Value {
             "import": "#import \"@sculta/doc:0.1.0\": *",
             "primitives": [
                 "doc-setup(format: \"deck-16x9\"|\"deck-4x3\"|\"letter\"|\"a4\"|\"poster-a1\", theme: \"slate-light\"|\"slate-dark\"|\"editorial-light\"|\"midnight-dark\", min_font: auto, body_font: auto, safe_margin: auto, font: auto, version: none, status: \"draft\"|\"final\", date: none, single_sheet: auto, footer: none)[body]",
-                "cover-slide(title:, subtitle:, kicker:, meta:, tag:, highlights: (), page-num: true, id:)",
+                "doc-header(title:, subtitle:, kicker:, meta:, tag:, id:)",
+                "cover-slide(title:, subtitle:, kicker:, meta:, tag:, highlights: (), aside: none, page-num: true, id:)",
                 "slide(title:, kicker:, subtitle:, footer: auto, page-num: true, id:)[body]",
                 "section-page(title:, subtitle:, kicker:, id:)",
                 "cols(gutter: 18pt, widths: auto, id:)[...]",
                 "grid(columns: 2, gutter: 14pt, row-gutter: 14pt, id:)[...]",
                 "stack(gap: 12pt, dir: ttb, id:)[...]",
-                "card(title:, density: \"normal\"|\"compact\", height: auto, accent: none, variant: \"panel\"|\"flat\", id:)[body]",
-                "metric(value, label:, delta: none, tone: \"accent\", id:)",
-                "badge(label, tone: \"accent\"|\"success\"|\"warn\"|\"danger\"|\"neutral\", id:)",
+                "card(title:, density: \"normal\"|\"compact\", height: auto, accent: none, variant: \"panel\"|\"flat\"|\"hero\", id:)[body]",
+                "metric(value, label:, delta: none, tone: \"accent\", variant: \"panel\"|\"hero\", id:)",
+                "badge(label, tone: \"accent\"|\"success\"|\"warn\"|\"danger\"|\"neutral\"|\"hero\", id:)",
                 "bar-chart(items: ((label:, value:, display:, pct:, tone:),), title:, unit:, max-val: auto, id:)",
                 "timeline(items: ((date:, title:, detail:, tone:),), id:)",
-                "callout(tone: \"info\"|\"warn\"|\"danger\"|\"success\", title:, id:)[body]",
+                "callout(tone: \"info\"|\"warn\"|\"danger\"|\"success\", title:, variant: \"panel\"|\"hero\", id:)[body]",
                 "comparison(left-title:, right-title:, id:)[left][right]",
-                "table-clean(columns: auto, headers: (), rows: (), align: auto, variant: \"minimal\"|\"boxed\", id:)",
+                "table-clean(columns: auto, headers: (), rows: (), align: auto, variant: \"minimal\"|\"boxed\", highlight-col: none, id:)",
                 "figure-ref(path, caption:, fit: \"contain\", width: 100%, height: auto, frame: false, id:)"
             ]
         }),

@@ -21,10 +21,10 @@ description: Author, lint, preview, and export deterministic decks, technical br
 
 | Format | Dimensions | Default Margin | Default Body | Floor | Usable Body |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `deck-16x9` | `960 × 540 pt` | `36 pt` | `13 pt` | `11 pt` | `888 × 365 pt` (22pt footer reserved, ~4–5 bullets/card) |
-| `deck-4x3` | `800 × 600 pt` | `36 pt` | `13 pt` | `11 pt` | `728 × 448 pt` |
-| `letter` | `612 × 792 pt` | `48 pt` | `10 pt` | `8.5 pt` | `516 × 696 pt` |
-| `a4` | `595 × 842 pt` | `48 pt` | `10 pt` | `8.5 pt` | `499 × 746 pt` |
+| `deck-16x9` | `960 × 540 pt` | `36 pt` | `13.5 pt` | `11 pt` | `888 × 365 pt` (`30.5pt` footer reserved, ~4–5 bullets/card) |
+| `deck-4x3` | `800 × 600 pt` | `36 pt` | `13.5 pt` | `11 pt` | `728 × 425 pt` (`30.5pt` footer reserved) |
+| `letter` | `612 × 792 pt` | `48 pt` | `10.5 pt` | `8.5 pt` | `516 × 670 pt` (`26pt` running footer reserved) |
+| `a4` | `595 × 842 pt` | `48 pt` | `10.5 pt` | `8.5 pt` | `499 × 719 pt` (`26pt` running footer reserved) |
 | `poster-a1` | `1684 × 2384 pt` | `56 pt` | `19 pt` | `14 pt` | `1571 × 2271 pt` (`single_sheet: true`) |
 
 Themes (all WCAG AA `>= 4.5:1`): `slate-light`, `slate-dark`, `editorial-light`, `midnight-dark`.
@@ -32,19 +32,20 @@ Themes (all WCAG AA `>= 4.5:1`): `slate-light`, `slate-dark`, `editorial-light`,
 ## 3. Core `@sculta/doc:0.1.0` Primitives
 
 - `#doc-setup(format:, theme:, min_font: auto, body_font: auto, safe_margin: auto, version:, status:, date:, single_sheet: auto, footer: none)[body]`
-- `#cover-slide(kicker:, title:, subtitle:, meta:, tag:, id:)`
+- `#doc-header(kicker:, title:, subtitle:, meta:, tag:, id:)`
+- `#cover-slide(kicker:, title:, subtitle:, meta:, tag:, highlights: (), aside: none, page-num: true, id:)`
 - `#slide(kicker:, title:, subtitle:, footer: auto, page-num: true, id:)[body]` — owns exactly 1 physical page.
 - `#section-page(title:, subtitle:, kicker:, id:)`
 - `#cols(gutter: 18pt, widths: auto, id:)[left][right]` — ratios auto-convert to `fr` so gutters never clip.
 - `#grid(columns: 2, gutter: 14pt, row-gutter: 14pt)[...]` / `#stack(gap: 12pt)[...]`
-- `#card(title:, density: "normal"|"compact", height: auto, accent: none, variant: "panel"|"flat", id:)[body]`
-- `#metric(value, label:, delta: none, tone: "accent", id:)`
-- `#badge(label, tone: "accent"|"success"|"warn"|"danger"|"neutral", id:)`
+- `#card(title:, density: "normal"|"compact", height: auto, accent: none, variant: "panel"|"flat"|"hero", id:)[body]`
+- `#metric(value, label:, delta: none, tone: "accent", variant: "panel"|"hero", id:)`
+- `#badge(label, tone: "accent"|"success"|"warn"|"danger"|"neutral"|"hero", id:)`
 - `#bar-chart(items: ((label:, value:, display:, pct:, tone:),), title:, unit:, id:)`
 - `#timeline(items: ((date:, title:, detail:, tone:),), id:)`
-- `#callout(tone: "info"|"warn"|"danger"|"success", title:, id:)[body]`
+- `#callout(tone: "info"|"warn"|"danger"|"success", title:, variant: "panel"|"hero", id:)[body]`
+- `#table-clean(columns: auto, headers: (), rows: (), align: auto, variant: "minimal"|"boxed", highlight-col: none, id:)`
 - `#comparison(left-title:, right-title:)[left][right]`
-- `#table-clean(columns: auto, headers: (), rows: (), align: auto, variant: "minimal"|"boxed", id:)`
 - `#figure-ref(path, caption:, fit: "contain", width: 100%, height: auto, frame: false, id:)`
 
 ## 4. Common Pitfalls

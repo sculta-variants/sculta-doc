@@ -1099,7 +1099,7 @@ fn check_orphan_trailing_page(extracted: &ExtractedDocument, diagnostics: &mut V
     let Some(last) = extracted.pages.last() else {
         return;
     };
-    if last.slide_role.as_deref() == Some("section-page") {
+    if last.slide_role.is_some() {
         return;
     }
     let body_text_count = last.texts.iter().filter(|t| !t.is_marginal).count();
