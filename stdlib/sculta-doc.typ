@@ -1234,40 +1234,197 @@
     _resolve_grid_panel(cfg, height, row_info, render_panel)
   }]
 
-#let metric(value, label: "", delta: none, tone: "accent", variant: "panel", height: auto, id: none) = [#metadata("sculta-panel")<sculta-panel>#context {
+#let _tufte_num(val) = {
+  if type(val) == str {
+    let normalized = val.replace(
+      regex("(^|[\\s($])-(\\d)"),
+      m => m.captures.at(0) + "\u{2212}" + m.captures.at(1),
+    )
+    text(features: ("tnum",), normalized)
+  } else if type(val) == content {
+    text(features: ("tnum",))[#val]
+  } else {
+    text(features: ("tnum",), val)
+  }
+}
+
+#let _tufte_fmt_num(v) = {
+  let f = float(v)
+  let r = calc.round(f, digits: 2)
+  if r == calc.floor(r) {
+    str(int(r))
+  } else {
+    str(r)
+  }
+}
+
+#let _tufte_unit_suffix(unit) = {
+  if unit == "%" { "%" } else if unit != "" { " " + unit } else { "" }
+}
+
+#let _tufte_ref(reference) = {
+  if reference == none {
+    none
+  } else if type(reference) == dictionary {
+    (
+      value: float(reference.at("value")),
+      label: str(reference.at("label", default: _tufte_fmt_num(reference.at("value")))),
+    )
+  } else {
+    (
+      value: float(reference),
+      label: _tufte_fmt_num(reference),
+    )
+  }
+}
+
+#let _tufte_provenance(n: none, denominator: none, source: none) = {
+  let parts = ()
+  if n != none {
+    parts.push("n = " + str(n))
+  }
+  if denominator != none {
+    parts.push("denom: " + str(denominator))
+  }
+  if source != none {
+    parts.push("Source: " + str(source))
+  }
+  if parts.len() > 0 { parts.join(" · ") } else { none }
+}
+
+#let _tufte_panel_wrap(cfg, is_tufte, panel_inset, id, role, body) = {
+  if is_tufte {
+    block(
+      width: 100%,
+      inset: (top: 8pt, bottom: 6pt, x: 0pt),
+      stroke: (top: 1.5pt + cfg.ink),
+    )[
+      #_container_tag(id, role)
+      #body
+    ]
+  } else {
+    block(
+      width: 100%,
+      inset: panel_inset,
+      radius: 6pt,
+      fill: cfg.surface,
+      stroke: 0.75pt + cfg.border,
+    )[
+      #_container_tag(id, role)
+      #body
+    ]
+  }
+}
+
+#let _tufte_check_bar_frac(it, denom) = {
+  let lbl = str(it.at("label", default: ""))
+  let has_val = "value" in it
+  let has_pct = "pct" in it
+  let val = float(it.at("value", default: 0))
+  if has_val and has_pct {
+    let expected = val / denom
+    let given = float(it.pct)
+    if calc.abs(given - expected) > 0.02 {
+      panic("SCALE_INTEGRITY: bar-chart item '" + lbl + "' pct disagrees with value/max")
+    }
+    calc.max(0.0, calc.min(1.0, expected))
+  } else if has_pct {
+    calc.max(0.0, calc.min(1.0, float(it.pct)))
+  } else {
+    calc.max(0.0, calc.min(1.0, val / denom))
+  }
+}
+
+#let _tufte_extent_rail(cfg, min_lbl, max_lbl, label_sz) = {
+  layout(avail => {
+    let left_t = _tufte_num(min_lbl)
+    let right_t = _tufte_num(max_lbl)
+    let min_w = measure(text(size: label_sz, left_t)).width
+    let max_w = measure(text(size: label_sz, right_t)).width
+    std.stack(
+      dir: ttb,
+      spacing: 2.5pt,
+      line(length: 100%, stroke: 0.5pt + cfg.divider),
+      if avail.width >= min_w + max_w + 8pt {
+        std.grid(
+          columns: (auto, 1fr, auto),
+          text(size: label_sz, fill: cfg.muted, left_t),
+          [],
+          text(size: label_sz, fill: cfg.muted, right_t),
+        )
+      } else {
+        align(right, text(size: label_sz, fill: cfg.muted, _tufte_num(min_lbl + "–" + max_lbl)))
+      },
+    )
+  })
+}
+
+#let metric(
+  value,
+  label: "",
+  delta: none,
+  context-note: none,
+  denominator: none,
+  source: none,
+  sparkline: none,
+  tone: "accent",
+  variant: "panel",
+  height: auto,
+  id: none,
+) = [#metadata("sculta-panel")<sculta-panel>#context {
     let cfg = _sculta_state.get()
     let defaults = _format_defaults(cfg.format)
     let is_hero = variant == "hero"
+    let is_tufte = variant == "tufte"
     let pair = _tone_pair(cfg, tone)
-    let top_col = if is_hero { cfg.hero_accent } else { pair.fg }
+    let top_col = if is_hero { cfg.hero_accent } else if is_tufte { cfg.ink } else { pair.fg }
     let border_col = if is_hero { cfg.hero_border } else { cfg.border }
     let fill_col = if is_hero { cfg.hero_bg } else { cfg.surface }
     let val_col = if is_hero { cfg.hero_ink } else { pair.fg }
     let lbl_col = if is_hero { cfg.hero_muted } else { cfg.muted }
     let delta_tone = if is_hero { "hero" } else { tone }
-    let label_sz = calc.max(defaults.body - 1.5pt, defaults.floor, cfg.min_font)
+    let floor_sz = calc.max(defaults.floor, cfg.min_font)
+    let label_sz = calc.max(defaults.body - 1.5pt, floor_sz)
+    let prov = _tufte_provenance(denominator: denominator, source: source)
+    let spacing = if cfg.format == "poster-a1" { 14pt } else if cfg.format == "deck-16x9" or cfg.format == "deck-4x3" { 8pt } else { 6pt }
+    let inner = std.stack(
+      dir: ttb,
+      spacing: spacing,
+      text(size: defaults.metric, weight: "bold", fill: val_col, _tufte_num(value)),
+      ..if label != "" { (text(size: label_sz, fill: lbl_col, label),) } else { () },
+      ..if sparkline != none { (sparkline,) } else { () },
+      ..if delta != none { (badge(_tufte_num(delta), tone: delta_tone),) } else { () },
+      ..if context-note != none { (text(size: floor_sz, fill: lbl_col, _tufte_num(context-note)),) } else { () },
+      ..if prov != none { (text(size: floor_sz, fill: lbl_col, _tufte_num(prov)),) } else { () },
+    )
     let row_info = _sculta_grid_row.get().last()
-    let render_panel = (h, tagged) => _accent_panel(
-      id,
-      "metric",
-      fill: fill_col,
-      border: 0.75pt + border_col,
-      accent: top_col,
-      edge: "top",
-      strip: 3pt,
-      height: h,
-      inset: 12pt,
-      breakable: false,
-      tagged: tagged,
-    )[
-      #std.stack(
-        dir: ttb,
-        spacing: if cfg.format == "poster-a1" { 14pt } else if cfg.format == "deck-16x9" or cfg.format == "deck-4x3" { 8pt } else { 6pt },
-        text(size: defaults.metric, weight: "bold", fill: val_col, value),
-        ..if label != "" { (text(size: label_sz, fill: lbl_col, label),) } else { () },
-        ..if delta != none { (badge(delta, tone: delta_tone),) } else { () },
+    let render_panel = (h, tagged) => if is_tufte {
+      block(
+        width: 100%,
+        height: h,
+        breakable: false,
+        inset: (top: 8pt, bottom: 6pt, x: 0pt),
+        stroke: (top: 1.5pt + top_col),
+      )[
+        #if tagged { _container_tag(id, "metric") }
+        #inner
+      ]
+    } else {
+      _accent_panel(
+        id,
+        "metric",
+        fill: fill_col,
+        border: 0.75pt + border_col,
+        accent: top_col,
+        edge: "top",
+        strip: 3pt,
+        height: h,
+        inset: 12pt,
+        breakable: false,
+        tagged: tagged,
+        inner,
       )
-    ]
+    }
     _resolve_grid_panel(cfg, height, row_info, render_panel)
   }]
 
@@ -1305,16 +1462,49 @@
   }
 }
 
-#let bar-chart(items: (), title: none, unit: "", max-val: auto, id: none) = {
+#let bar-chart(
+  items: (),
+  title: none,
+  unit: "",
+  max-val: auto,
+  reference: none,
+  source: none,
+  n: none,
+  denominator: none,
+  variant: "panel",
+  min-sliver: false,
+  id: none,
+) = {
   context {
     let cfg = _sculta_state.get()
     let defaults = _format_defaults(cfg.format)
     let is_deck = cfg.format == "deck-16x9" or cfg.format == "deck-4x3"
+    let is_tufte = variant == "tufte"
     let label_sz = calc.max(cfg.min_font, defaults.floor)
     let row_text_sz = if is_deck { calc.max(defaults.body - 1pt, label_sz) } else { label_sz }
+    let ref_obj = _tufte_ref(reference)
+    let all_pct_only = items.len() > 0 and items.all(it => "pct" in it and "value" not in it)
+    let any_pct_only = items.any(it => "pct" in it and "value" not in it)
+    if any_pct_only and not all_pct_only {
+      panic("SCALE_INTEGRITY: bar-chart cannot mix pct-only and value items on one scale")
+    }
+    if all_pct_only {
+      if max-val != auto and float(max-val) != 1.0 and float(max-val) != 100.0 {
+        panic("SCALE_INTEGRITY: bar-chart with pct-only items cannot use arbitrary max-val; supply numeric 'value' fields")
+      }
+      if ref_obj != none and (ref_obj.value < 0.0 or ref_obj.value > 1.0) {
+        panic("SCALE_INTEGRITY: bar-chart with pct-only items requires reference in 0.0..=1.0 (or supply numeric 'value' fields)")
+      }
+      for it in items {
+        let p = float(it.pct)
+        if p < 0.0 or p > 1.0 {
+          panic("SCALE_INTEGRITY: bar-chart pct-only item '" + it.at("label", default: "") + "' must be in 0.0..=1.0 (use 'value' for raw numbers)")
+        }
+      }
+    }
     let raw_vals = items.map(it => float(it.at("value", default: 0)))
     let max_raw = if raw_vals.len() > 0 { calc.max(..raw_vals) } else { 0.0 }
-    let all_pct_range = raw_vals.len() > 0 and raw_vals.all(v => v >= 0.0 and v <= 100.0) and max_raw >= 10.0
+    let all_pct_range = not all_pct_only and raw_vals.len() > 0 and raw_vals.all(v => v >= 0.0 and v <= 100.0) and max_raw >= 10.0
     let display_matches_pct = it => {
       if "display" not in it { return false }
       let m = str(it.display).trim().match(regex("^(\\d+(?:\\.\\d+)?)\\s*%"))
@@ -1324,7 +1514,9 @@
     let unit_pct_ok = unit == "%" and items.all(it => "display" not in it or display_matches_pct(it))
     let all_pct_display = items.len() > 0 and items.all(display_matches_pct)
     let is_pct_chart = all_pct_range and (unit_pct_ok or all_pct_display)
-    let computed_max = if max-val != auto {
+    let base_max = if all_pct_only {
+      1.0
+    } else if max-val != auto {
       float(max-val)
     } else if is_pct_chart {
       100.0
@@ -1333,47 +1525,118 @@
     } else {
       1.0
     }
+    let computed_max = if not all_pct_only and max-val == auto and ref_obj != none and ref_obj.value > base_max {
+      ref_obj.value
+    } else {
+      base_max
+    }
     let denom = if computed_max > 0 { computed_max } else { 1.0 }
+    let ref_frac = if ref_obj != none {
+      if all_pct_only {
+        ref_obj.value
+      } else {
+        let rf = ref_obj.value / denom
+        if rf >= 0.0 and rf <= 1.0 { rf } else { none }
+      }
+    } else {
+      none
+    }
+    let rail_max_label = if all_pct_only {
+      "100%"
+    } else {
+      _tufte_fmt_num(denom) + _tufte_unit_suffix(unit)
+    }
+    let fracs = items.map(it => _tufte_check_bar_frac(it, denom))
+    let has_sliver = min-sliver and fracs.any(f => f > 0.0 and f < 0.015)
+    let unit_suffix = _tufte_unit_suffix(unit)
+    let prov = _tufte_provenance(n: n, denominator: denominator, source: source)
     let bar_h = if cfg.format == "poster-a1" { 20pt } else if is_deck { 15pt } else { 10pt }
     let row_gap = if is_deck { 10pt } else { 8pt }
     let panel_inset = if is_deck { 14pt } else { 12pt }
-    block(
-      width: 100%,
-      inset: panel_inset,
-      radius: 6pt,
-      fill: cfg.surface,
-      stroke: 0.75pt + cfg.border,
-    )[
-      #_container_tag(id, "bar-chart")
+    let show_rail = is_tufte or ref_obj != none or unit != "" or has_sliver or prov != none
+    _tufte_panel_wrap(cfg, is_tufte, panel_inset, id, "bar-chart")[
       #if title != none {
         text(size: calc.max(defaults.body + 1pt, label_sz), weight: "bold", fill: cfg.ink, title)
         v(8pt)
       }
       #if items.len() > 0 {
-        let disps = items.map(it => if "display" in it { str(it.display) } else { str(it.at("value", default: "")) + unit })
+        let disps = items.map(it => if "display" in it {
+          str(it.display)
+        } else if "value" not in it and "pct" in it {
+          _tufte_fmt_num(float(it.pct) * 100.0) + "%"
+        } else {
+          str(it.at("value", default: "")) + unit
+        })
         let cells = ()
+        if ref_obj != none and ref_frac != none {
+          cells.push([])
+          cells.push(layout(cell => {
+            let w = if cell.width == float.inf * 1pt { 120pt } else { cell.width }
+            let lbl_node = text(size: label_sz, fill: cfg.muted, _tufte_num(ref_obj.label))
+            let lw = measure(lbl_node).width
+            let rx = calc.max(0pt, calc.min(calc.max(0pt, w - lw), ref_frac * w - lw / 2))
+            box(width: w, height: label_sz * 1.15)[
+              #place(top + left, dx: rx, lbl_node)
+            ]
+          }))
+          cells.push([])
+        }
         for (i, it) in items.enumerate() {
           let lbl = it.at("label", default: "")
-          let val = float(it.at("value", default: 0))
-          let frac = calc.max(0.02, calc.min(1.0, if "pct" in it { float(it.pct) } else { val / denom }))
+          let frac = fracs.at(i)
           let disp = disps.at(i)
           let tone = it.at("tone", default: "accent")
           let bar_col = _tone_pair(cfg, tone).fg
+          let bar_node = if frac > 0.0 {
+            let w = if min-sliver and frac < 0.015 { 1.5pt } else { frac * 100% }
+            align(left, block(width: w, height: bar_h, radius: if is_tufte { 1.5pt } else { 3pt }, fill: bar_col))
+          } else {
+            []
+          }
+          let ref_line_node = if ref_frac != none {
+            place(
+              top + left,
+              dx: ref_frac * 100% - ref_frac * 0.75pt,
+              dy: 0pt,
+              rect(width: 0.75pt, height: bar_h, fill: cfg.muted),
+            )
+          } else {
+            none
+          }
           cells.push(text(size: row_text_sz, fill: cfg.ink, lbl))
-          cells.push(block(width: 100%, height: bar_h, radius: 3pt, fill: cfg.surface_alt, clip: true)[
-            #align(left, block(width: frac * 100%, height: bar_h, radius: 3pt, fill: bar_col))
-          ])
-          cells.push(text(size: row_text_sz, weight: "bold", fill: cfg.ink, disp))
+          if is_tufte {
+            cells.push(block(
+              width: 100%,
+              height: bar_h,
+              fill: none,
+              stroke: (left: 0.75pt + cfg.divider),
+              clip: false,
+            )[
+              #bar_node
+              #if ref_line_node != none { ref_line_node }
+            ])
+          } else {
+            cells.push(block(width: 100%, height: bar_h, radius: 3pt, fill: cfg.surface_alt, clip: true)[
+              #bar_node
+              #if ref_line_node != none { ref_line_node }
+            ])
+          }
+          cells.push(text(size: row_text_sz, weight: "bold", fill: cfg.ink, _tufte_num(disp)))
+        }
+        if show_rail {
+          cells.push([])
+          cells.push(_tufte_extent_rail(cfg, "0", rail_max_label, label_sz))
+          cells.push([])
         }
         layout(avail => {
           let val_col = if avail.width != float.inf * 1pt and avail.width > 60pt {
             let cap_w = avail.width * 0.28
-            let max_disp_w = calc.max(..disps.map(d => measure(text(size: row_text_sz, weight: "bold", d)).width))
+            let max_disp_w = calc.max(..disps.map(d => measure(text(size: row_text_sz, weight: "bold", _tufte_num(d))).width))
             if max_disp_w > cap_w {
               let word_widths = disps
                 .map(d => d.split(regex("[ \\t\\n\\r]+")).filter(w => w != ""))
                 .flatten()
-                .map(w => measure(text(size: row_text_sz, weight: "bold", w)).width)
+                .map(w => measure(text(size: row_text_sz, weight: "bold", _tufte_num(w))).width)
               let max_word_w = if word_widths.len() > 0 { calc.max(..word_widths) } else { 0pt }
               if max_word_w <= cap_w {
                 cap_w
@@ -1396,6 +1659,543 @@
             ..cells,
           )
         })
+      }
+      #if has_sliver {
+        v(5pt)
+        text(size: label_sz, style: "italic", fill: cfg.muted)[Bars < 1.5% drawn at minimum visible width.]
+      }
+      #if prov != none {
+        v(4pt)
+        text(size: label_sz, fill: cfg.muted, _tufte_num(prov))
+      }
+    ]
+  }
+}
+
+#let sparkline(
+  values,
+  width: 64pt,
+  height: 14pt,
+  tone: "accent",
+  show-endpoints: true,
+  show-band: none,
+  label-last: none,
+  id: none,
+) = {
+  context {
+    let cfg = _sculta_state.get()
+    let defaults = _format_defaults(cfg.format)
+    let col = _tone_pair(cfg, tone).fg
+    let floor_sz = calc.max(cfg.min_font, defaults.floor)
+    let lbl_sz = calc.max(text.size * 0.9, floor_sz)
+    let vals = if type(values) == array { values.map(v => float(v)) } else { () }
+    let has_band = type(show-band) == array and show-band.len() == 2
+    let plot = box(width: width, height: height, baseline: 20%)[
+      #_tag(id, "sparkline")
+      #if vals.len() > 0 {
+        let all_y = vals
+        if has_band {
+          all_y = all_y + (float(show-band.at(0)), float(show-band.at(1)))
+        }
+        let y_min = calc.min(..all_y)
+        let y_max = calc.max(..all_y)
+        let span = y_max - y_min
+        let y_frac = v => if span > 0.0 { (float(v) - y_min) / span } else { 0.5 }
+        let pad_x = if show-endpoints { 2.5pt } else { 0.5pt }
+        let pad_y = if show-endpoints { 2.5pt } else { 1pt }
+        let iw = calc.max(1pt, width - 2 * pad_x)
+        let ih = calc.max(1pt, height - 2 * pad_y)
+        let pt_y = v => pad_y + (1.0 - y_frac(v)) * ih
+        let pt_x = i => if vals.len() <= 1 { pad_x + iw / 2 } else { pad_x + (i / (vals.len() - 1)) * iw }
+        if has_band {
+          let b_top = pt_y(calc.max(float(show-band.at(0)), float(show-band.at(1))))
+          let b_bot = pt_y(calc.min(float(show-band.at(0)), float(show-band.at(1))))
+          place(
+            top + left,
+            dx: 0pt,
+            dy: b_top,
+            rect(width: width, height: calc.max(1pt, b_bot - b_top), fill: cfg.surface_alt),
+          )
+        }
+        if vals.len() >= 2 {
+          let xs = range(vals.len()).map(i => pt_x(i))
+          let ys = vals.map(v => pt_y(v))
+          let min_x = calc.min(..xs)
+          let min_y = calc.min(..ys)
+          let cmds = (curve.move((xs.at(0) - min_x, ys.at(0) - min_y)),)
+          for i in range(1, vals.len()) {
+            cmds.push(curve.line((xs.at(i) - min_x, ys.at(i) - min_y)))
+          }
+          place(
+            top + left,
+            dx: min_x,
+            dy: min_y,
+            curve(stroke: (paint: col, thickness: 1.1pt, cap: "round", join: "round"), ..cmds),
+          )
+        }
+        if show-endpoints {
+          let r_start = if vals.len() == 1 { 1.8pt } else { 1.3pt }
+          place(
+            top + left,
+            dx: pt_x(0) - r_start,
+            dy: pt_y(vals.at(0)) - r_start,
+            circle(radius: r_start, fill: col),
+          )
+          if vals.len() >= 2 {
+            let last_i = vals.len() - 1
+            let r_end = 1.8pt
+            place(
+              top + left,
+              dx: pt_x(last_i) - r_end,
+              dy: pt_y(vals.at(last_i)) - r_end,
+              circle(radius: r_end, fill: col),
+            )
+          }
+        }
+      } else {
+        place(
+          top + left,
+          dx: 0pt,
+          dy: height / 2 - 0.35pt,
+          rect(width: width, height: 0.7pt, fill: cfg.divider),
+        )
+      }
+    ]
+    if label-last != none {
+      box(baseline: 0%)[#plot#h(4pt)#text(size: lbl_sz, weight: "medium", fill: col, _tufte_num(label-last))]
+    } else {
+      plot
+    }
+  }
+}
+
+#let dot-interval(
+  items: (),
+  title: none,
+  unit: "",
+  min-val: auto,
+  max-val: auto,
+  zero-base: false,
+  reference: none,
+  source: none,
+  n: none,
+  variant: "tufte",
+  id: none,
+) = {
+  context {
+    let cfg = _sculta_state.get()
+    let defaults = _format_defaults(cfg.format)
+    let is_deck = cfg.format == "deck-16x9" or cfg.format == "deck-4x3"
+    let is_tufte = variant == "tufte"
+    let label_sz = calc.max(cfg.min_font, defaults.floor)
+    let row_text_sz = if is_deck { calc.max(defaults.body - 1pt, label_sz) } else { label_sz }
+    let ref_obj = _tufte_ref(reference)
+    let unit_suffix = _tufte_unit_suffix(unit)
+    let prov = _tufte_provenance(n: n, source: source)
+    let track_h = if cfg.format == "poster-a1" { 18pt } else if is_deck { 14pt } else { 12pt }
+    let dot_r = if cfg.format == "poster-a1" { 4pt } else { 3pt }
+    let row_gap = if is_deck { 9pt } else { 7pt }
+    let panel_inset = if is_deck { 14pt } else { 12pt }
+    let all_lo = items.map(it => {
+      let v = float(it.at("value", default: 0))
+      let lo = float(it.at("lo", default: v))
+      let hi = float(it.at("hi", default: v))
+      calc.min(v, lo, hi)
+    })
+    let all_hi = items.map(it => {
+      let v = float(it.at("value", default: 0))
+      let lo = float(it.at("lo", default: v))
+      let hi = float(it.at("hi", default: v))
+      calc.max(v, lo, hi)
+    })
+    if ref_obj != none {
+      all_lo.push(ref_obj.value)
+      all_hi.push(ref_obj.value)
+    }
+    let domain_min = if min-val != auto {
+      float(min-val)
+    } else if all_lo.len() == 0 {
+      0.0
+    } else if zero-base {
+      calc.min(0.0, ..all_lo)
+    } else {
+      calc.min(..all_lo)
+    }
+    let raw_max = if max-val != auto {
+      float(max-val)
+    } else if all_hi.len() == 0 {
+      1.0
+    } else if zero-base {
+      calc.max(0.0, ..all_hi)
+    } else {
+      calc.max(..all_hi)
+    }
+    let domain_max = if raw_max > domain_min { raw_max } else { domain_min + 1.0 }
+    let span = domain_max - domain_min
+    let pos_frac = v => calc.max(0.0, calc.min(1.0, (float(v) - domain_min) / span))
+    let ref_frac = if ref_obj != none {
+      let rf = (ref_obj.value - domain_min) / span
+      if rf >= 0.0 and rf <= 1.0 { rf } else { none }
+    } else {
+      none
+    }
+    _tufte_panel_wrap(cfg, is_tufte, panel_inset, id, "dot-interval")[
+      #if title != none {
+        text(size: calc.max(defaults.body + 1pt, label_sz), weight: "bold", fill: cfg.ink, title)
+        v(8pt)
+      }
+      #if items.len() > 0 {
+        let disps = items.map(it => if "display" in it {
+          str(it.display)
+        } else {
+          _tufte_fmt_num(it.at("value", default: 0)) + unit_suffix
+        })
+        let cells = ()
+        if ref_obj != none and ref_frac != none {
+          cells.push([])
+          cells.push(layout(cell => {
+            let w = if cell.width == float.inf * 1pt { 120pt } else { cell.width }
+            let lbl_node = text(size: label_sz, fill: cfg.muted, _tufte_num(ref_obj.label))
+            let lw = measure(lbl_node).width
+            let pad_x = dot_r
+            let iw = calc.max(1pt, w - 2 * pad_x)
+            let rx = calc.max(0pt, calc.min(calc.max(0pt, w - lw), pad_x + ref_frac * iw - lw / 2))
+            box(width: w, height: label_sz * 1.15)[
+              #place(top + left, dx: rx, lbl_node)
+            ]
+          }))
+          cells.push([])
+        }
+        for (i, it) in items.enumerate() {
+          let lbl = it.at("label", default: "")
+          let val = float(it.at("value", default: 0))
+          let lo = float(it.at("lo", default: val))
+          let hi = float(it.at("hi", default: val))
+          let col = _tone_pair(cfg, it.at("tone", default: "accent")).fg
+          let disp = disps.at(i)
+          cells.push(text(size: row_text_sz, fill: cfg.ink, lbl))
+          cells.push(layout(cell => {
+            let w = if cell.width == float.inf * 1pt { 120pt } else { cell.width }
+            let pad_x = dot_r
+            let iw = calc.max(1pt, w - 2 * pad_x)
+            let x_val = pad_x + pos_frac(val) * iw
+            let lo_v = calc.min(lo, hi)
+            let hi_v = calc.max(lo, hi)
+            let x_lo = pad_x + pos_frac(lo_v) * iw
+            let x_hi = pad_x + pos_frac(hi_v) * iw
+            let cy = track_h / 2
+            box(width: w, height: track_h)[
+              #place(top + left, dx: pad_x, dy: cy - 0.25pt, rect(width: iw, height: 0.5pt, fill: cfg.divider))
+              #if ref_frac != none {
+                place(top + left, dx: pad_x + ref_frac * iw - 0.375pt, dy: 0pt, rect(width: 0.75pt, height: track_h, fill: cfg.muted))
+              }
+              #if hi_v > lo_v {
+                place(top + left, dx: x_lo, dy: cy - 0.75pt, rect(width: calc.max(1pt, x_hi - x_lo), height: 1.5pt, fill: col))
+                place(top + left, dx: x_lo - 0.5pt, dy: cy - dot_r, rect(width: 1pt, height: dot_r * 2, fill: col))
+                place(top + left, dx: x_hi - 0.5pt, dy: cy - dot_r, rect(width: 1pt, height: dot_r * 2, fill: col))
+              }
+              #place(top + left, dx: x_val - dot_r, dy: cy - dot_r, circle(radius: dot_r, fill: col))
+            ]
+          }))
+          cells.push(text(size: row_text_sz, weight: "bold", fill: cfg.ink, _tufte_num(disp)))
+        }
+        cells.push([])
+        cells.push(_tufte_extent_rail(
+          cfg,
+          _tufte_fmt_num(domain_min) + unit_suffix,
+          _tufte_fmt_num(domain_max) + unit_suffix,
+          label_sz,
+        ))
+        cells.push([])
+        std.grid(
+          columns: (32%, 1fr, auto),
+          column-gutter: 10pt,
+          row-gutter: row_gap,
+          align: (left + horizon, horizon, right + horizon),
+          ..cells,
+        )
+      }
+      #if prov != none {
+        v(5pt)
+        text(size: label_sz, fill: cfg.muted, _tufte_num(prov))
+      }
+    ]
+  }
+}
+
+#let _slope_nudge(entries, base_pad_top, gap) = {
+  let sorted = entries.sorted(key: e => (e.y_raw, e.idx))
+  let out = (:)
+  let prev_bot = none
+  let max_bot = 0pt
+  for e in sorted {
+    let desired = e.y_raw - e.h / 2
+    let y_top = if prev_bot == none {
+      calc.max(0pt, desired)
+    } else {
+      calc.max(desired, prev_bot + gap)
+    }
+    let bot = y_top + e.h
+    out.insert(str(e.idx), y_top)
+    prev_bot = bot
+    if bot > max_bot {
+      max_bot = bot
+    }
+  }
+  (positions: out, max_bot: calc.max(base_pad_top, max_bot))
+}
+
+#let slopegraph(
+  items: (),
+  left-label: "",
+  right-label: "",
+  title: none,
+  unit: "",
+  source: none,
+  n: none,
+  variant: "tufte",
+  id: none,
+) = {
+  context {
+    let cfg = _sculta_state.get()
+    let defaults = _format_defaults(cfg.format)
+    let is_deck = cfg.format == "deck-16x9" or cfg.format == "deck-4x3"
+    let is_tufte = variant == "tufte"
+    let label_sz = calc.max(cfg.min_font, defaults.floor)
+    let unit_suffix = _tufte_unit_suffix(unit)
+    let prov = _tufte_provenance(n: n, source: source)
+    let panel_inset = if is_deck { 14pt } else { 12pt }
+    _tufte_panel_wrap(cfg, is_tufte, panel_inset, id, "slopegraph")[
+      #if title != none {
+        text(size: calc.max(defaults.body + 1pt, label_sz), weight: "bold", fill: cfg.ink, title)
+        v(8pt)
+      }
+      #if items.len() > 0 {
+        let all_vals = ()
+        for it in items {
+          all_vals.push(float(it.at("left", default: 0)))
+          all_vals.push(float(it.at("right", default: 0)))
+        }
+        let v_min = calc.min(..all_vals)
+        let v_max = calc.max(..all_vals)
+        let v_span = v_max - v_min
+        let min_gap = 4pt
+        let dot_r = 2.5pt
+        layout(avail => {
+          let total_w = if avail.width == float.inf * 1pt { 360pt } else { avail.width }
+          let gutter = 8pt
+          let side_w = calc.max(40pt, (total_w - 2 * gutter) * 0.34)
+          let mid_w = calc.max(36pt, total_w - 2 * side_w - 2 * gutter)
+          let left_nodes = ()
+          let right_nodes = ()
+          let left_hs = ()
+          let right_hs = ()
+          for it in items {
+            let lbl = it.at("label", default: "")
+            let l_disp = if "left-display" in it {
+              str(it.at("left-display"))
+            } else {
+              _tufte_fmt_num(it.at("left", default: 0)) + unit_suffix
+            }
+            let r_disp = if "right-display" in it {
+              str(it.at("right-display"))
+            } else {
+              _tufte_fmt_num(it.at("right", default: 0)) + unit_suffix
+            }
+            let l_node = text(size: label_sz, fill: cfg.ink)[#lbl #h(3pt) #text(weight: "bold", _tufte_num(l_disp))]
+            let r_node = text(size: label_sz, fill: cfg.ink)[#text(weight: "bold", _tufte_num(r_disp)) #h(3pt) #lbl]
+            left_nodes.push(l_node)
+            right_nodes.push(r_node)
+            left_hs.push(measure(width: side_w, l_node).height)
+            right_hs.push(measure(width: side_w, r_node).height)
+          }
+          let pad_v = label_sz * 0.75
+          let base_plot_h = calc.max(
+            96pt,
+            calc.max(
+              left_hs.fold(0pt, (a, b) => a + b + min_gap),
+              right_hs.fold(0pt, (a, b) => a + b + min_gap),
+            ) + pad_v,
+          )
+          let usable_h = calc.max(24pt, base_plot_h - 2 * pad_v)
+          let y_raw_of = v => if v_span > 0.0 {
+            pad_v + (1.0 - (float(v) - v_min) / v_span) * usable_h
+          } else {
+            base_plot_h / 2
+          }
+          let left_entries = items.enumerate().map(((i, it)) => (
+            idx: i,
+            y_raw: y_raw_of(it.at("left", default: 0)),
+            h: left_hs.at(i),
+          ))
+          let right_entries = items.enumerate().map(((i, it)) => (
+            idx: i,
+            y_raw: y_raw_of(it.at("right", default: 0)),
+            h: right_hs.at(i),
+          ))
+          let l_nudged = _slope_nudge(left_entries, pad_v, min_gap)
+          let r_nudged = _slope_nudge(right_entries, pad_v, min_gap)
+          let plot_h = calc.max(base_plot_h, l_nudged.max_bot + 4pt, r_nudged.max_bot + 4pt)
+          let x0 = dot_r + 1pt
+          let x1 = mid_w - dot_r - 1pt
+          let line_w = calc.max(4pt, x1 - x0)
+          std.grid(
+            columns: (side_w, mid_w, side_w),
+            column-gutter: gutter,
+            row-gutter: 6pt,
+            align: (right + bottom, center + bottom, left + bottom),
+            text(size: label_sz, weight: "bold", fill: cfg.muted, left-label),
+            [],
+            text(size: label_sz, weight: "bold", fill: cfg.muted, right-label),
+            box(width: side_w, height: plot_h)[
+              #for i in range(items.len()) {
+                let y_top = l_nudged.positions.at(str(i))
+                place(top + right, dy: y_top, left_nodes.at(i))
+              }
+            ],
+            box(width: mid_w, height: plot_h)[
+              #place(top + left, dx: x0 - 0.35pt, dy: 0pt, rect(width: 0.7pt, height: plot_h, fill: cfg.divider))
+              #place(top + left, dx: x1 - 0.35pt, dy: 0pt, rect(width: 0.7pt, height: plot_h, fill: cfg.divider))
+              #for (i, it) in items.enumerate() {
+                let col = _tone_pair(cfg, it.at("tone", default: "accent")).fg
+                let yl = y_raw_of(it.at("left", default: 0))
+                let yr = y_raw_of(it.at("right", default: 0))
+                let min_y = calc.min(yl, yr)
+                place(
+                  top + left,
+                  dx: x0,
+                  dy: min_y,
+                  curve(
+                    stroke: (paint: col, thickness: 1.25pt, cap: "round"),
+                    curve.move((0pt, yl - min_y)),
+                    curve.line((line_w, yr - min_y)),
+                  ),
+                )
+                place(top + left, dx: x0 - dot_r, dy: yl - dot_r, circle(radius: dot_r, fill: col))
+                place(top + left, dx: x1 - dot_r, dy: yr - dot_r, circle(radius: dot_r, fill: col))
+              }
+            ],
+            box(width: side_w, height: plot_h)[
+              #for i in range(items.len()) {
+                let y_top = r_nudged.positions.at(str(i))
+                place(top + left, dy: y_top, right_nodes.at(i))
+              }
+            ],
+          )
+        })
+      }
+      #if prov != none {
+        v(5pt)
+        text(size: label_sz, fill: cfg.muted, _tufte_num(prov))
+      }
+    ]
+  }
+}
+
+#let small-multiples(
+  panels: (),
+  columns: 2,
+  title: none,
+  unit: "",
+  shared-max: auto,
+  gutter: 14pt,
+  source: none,
+  n: none,
+  variant: "tufte",
+  id: none,
+) = {
+  context {
+    let cfg = _sculta_state.get()
+    let defaults = _format_defaults(cfg.format)
+    let is_deck = cfg.format == "deck-16x9" or cfg.format == "deck-4x3"
+    let is_tufte = variant == "tufte"
+    let label_sz = calc.max(cfg.min_font, defaults.floor)
+    let unit_suffix = _tufte_unit_suffix(unit)
+    let prov = _tufte_provenance(n: n, source: source)
+    let bar_h = if cfg.format == "poster-a1" { 14pt } else if is_deck { 10pt } else { 7.5pt }
+    let panel_inset = if is_deck { 14pt } else { 12pt }
+    let all_vals = ()
+    for p in panels {
+      for it in p.at("items", default: ()) {
+        all_vals.push(float(it.at("value", default: 0)))
+      }
+    }
+    let computed_shared_max = if shared-max != auto {
+      float(shared-max)
+    } else if all_vals.len() > 0 {
+      let m = calc.max(..all_vals)
+      if m > 0 { m } else { 1.0 }
+    } else {
+      1.0
+    }
+    let denom = if computed_shared_max > 0 { computed_shared_max } else { 1.0 }
+    let render_mini = p => {
+      let p_title = p.at("title", default: "")
+      let p_items = p.at("items", default: ())
+      let cells = ()
+      for it in p_items {
+        let lbl = it.at("label", default: "")
+        let frac = _tufte_check_bar_frac(it, denom)
+        let disp = if "display" in it {
+          str(it.display)
+        } else {
+          _tufte_fmt_num(it.at("value", default: 0)) + unit_suffix
+        }
+        let col = _tone_pair(cfg, it.at("tone", default: "accent")).fg
+        cells.push(text(size: label_sz, fill: cfg.ink, lbl))
+        cells.push(block(
+          width: 100%,
+          height: bar_h,
+          fill: if is_tufte { none } else { cfg.surface_alt },
+          stroke: if is_tufte { (left: 0.75pt + cfg.divider) } else { none },
+          radius: if is_tufte { 0pt } else { 2pt },
+          clip: true,
+        )[
+          #if frac > 0.0 {
+            align(left, block(width: frac * 100%, height: bar_h, radius: 1.5pt, fill: col))
+          }
+        ])
+        cells.push(text(size: label_sz, weight: "bold", fill: cfg.ink, _tufte_num(disp)))
+      }
+      block(
+        width: 100%,
+        inset: if is_tufte { (top: 6pt, bottom: 2pt, x: 0pt) } else { 8pt },
+        stroke: if is_tufte { (top: 0.75pt + cfg.divider) } else { 0.5pt + cfg.border },
+        radius: if is_tufte { 0pt } else { 4pt },
+        fill: if is_tufte { none } else { cfg.bg },
+      )[
+        #if p_title != "" {
+          text(size: label_sz, weight: "bold", fill: cfg.ink, p_title)
+          v(5pt)
+        }
+        #if p_items.len() > 0 {
+          std.grid(
+            columns: (32%, 1fr, auto),
+            column-gutter: 6pt,
+            row-gutter: 5pt,
+            align: (left + horizon, horizon, right + horizon),
+            ..cells,
+          )
+        }
+      ]
+    }
+    _tufte_panel_wrap(cfg, is_tufte, panel_inset, id, "small-multiples")[
+      #if title != none {
+        text(size: calc.max(defaults.body + 1pt, label_sz), weight: "bold", fill: cfg.ink, title)
+        v(8pt)
+      }
+      #if panels.len() > 0 {
+        std.grid(
+          columns: range(columns).map(_ => 1fr),
+          column-gutter: gutter,
+          row-gutter: gutter,
+          ..panels.map(render_mini),
+        )
+        v(6pt)
+        let disclosure = "Shared scale: 0 – " + _tufte_fmt_num(denom) + unit_suffix
+        text(size: label_sz, fill: cfg.muted, _tufte_num(if prov != none { disclosure + " · " + prov } else { disclosure }))
+      } else if prov != none {
+        text(size: label_sz, fill: cfg.muted, _tufte_num(prov))
       }
     ]
   }
@@ -1558,9 +2358,10 @@
   }
 }
 
-#let table-clean(columns: auto, headers: (), rows: (), align: auto, variant: "minimal", highlight-col: none, id: none) = {
+#let table-clean(columns: auto, headers: (), rows: (), align: auto, variant: "minimal", highlight-col: none, num-cols: (), id: none) = {
   context {
     let cfg = _sculta_state.get()
+    let is_tufte = variant == "tufte"
     let has_headers = headers.len() > 0
     let col_spec = if columns == auto and has_headers {
       headers.map(_ => 1fr)
@@ -1568,15 +2369,19 @@
       columns
     }
     let hl = if type(highlight-col) == int { highlight-col } else { none }
-    let num_cols = if type(col_spec) == array {
+    let col_count = if type(col_spec) == array {
       col_spec.len()
     } else if type(col_spec) == int {
       col_spec
     } else {
       headers.len()
     }
+    let num_col_list = if type(num-cols) == array { num-cols } else { () }
     let flat_cells = rows.flatten()
-    let body_cells = if hl == none or num_cols <= 0 {
+    let data_cell_count = flat_cells.filter(c => not (type(c) == content and (c.func() == table.hline or c.func() == table.vline))).len()
+    let data_row_count = if col_count > 0 { calc.ceil(data_cell_count / col_count) } else { 0 }
+    let last_y = (if has_headers { 1 } else { 0 }) + data_row_count - 1
+    let body_cells = if (hl == none and num_col_list.len() == 0) or col_count <= 0 {
       flat_cells
     } else {
       let out = ()
@@ -1585,10 +2390,12 @@
         if type(c) == content and (c.func() == table.hline or c.func() == table.vline) {
           out.push(c)
         } else {
-          if calc.rem(col_idx, num_cols) == hl {
-            out.push(text(weight: "bold", fill: cfg.ink)[#c])
+          let ci = calc.rem(col_idx, col_count)
+          let formatted = if ci in num_col_list { _tufte_num(c) } else { c }
+          if hl != none and ci == hl {
+            out.push(text(weight: "bold", fill: cfg.ink)[#formatted])
           } else {
-            out.push(c)
+            out.push(formatted)
           }
           col_idx += 1
         }
@@ -1604,6 +2411,22 @@
     }
     let tbl_stroke = if variant == "boxed" {
       0.5pt + cfg.border
+    } else if is_tufte {
+      (x, y) => if has_headers and y == 0 {
+        if hl != none and x == hl {
+          (top: 1.25pt + cfg.accent, bottom: 1pt + cfg.accent)
+        } else {
+          (top: 1.25pt + cfg.ink, bottom: 0.75pt + cfg.ink)
+        }
+      } else if not has_headers and y == 0 and y == last_y {
+        (top: 1.25pt + cfg.ink, bottom: 0.75pt + cfg.ink)
+      } else if not has_headers and y == 0 {
+        (top: 1.25pt + cfg.ink)
+      } else if y == last_y {
+        (bottom: 0.75pt + cfg.ink)
+      } else {
+        none
+      }
     } else {
       (x, y) => if has_headers and y == 0 {
         if hl != none and x == hl {
@@ -1616,9 +2439,26 @@
       }
     }
     let tbl_align = if align == auto {
-      left + horizon
+      if num_col_list.len() > 0 {
+        (x, _) => if x in num_col_list { right + horizon } else { left + horizon }
+      } else {
+        left + horizon
+      }
     } else {
       align
+    }
+    let tbl_fill = if is_tufte {
+      (x, _) => if hl != none and x == hl { cfg.accent_soft } else { none }
+    } else {
+      (x, y) => if has_headers and y == 0 {
+        if hl != none and x == hl { cfg.accent_soft } else { cfg.surface_alt }
+      } else if hl != none and x == hl {
+        cfg.accent_soft
+      } else if calc.odd(y) {
+        cfg.surface
+      } else {
+        cfg.bg
+      }
     }
     block(width: 100%, inset: (y: 4pt))[
       #_container_tag(id, "table-clean")
@@ -1628,15 +2468,7 @@
         align: tbl_align,
         inset: tbl_inset,
         stroke: tbl_stroke,
-        fill: (x, y) => if has_headers and y == 0 {
-          if hl != none and x == hl { cfg.accent_soft } else { cfg.surface_alt }
-        } else if hl != none and x == hl {
-          cfg.accent_soft
-        } else if calc.odd(y) {
-          cfg.surface
-        } else {
-          cfg.bg
-        },
+        fill: tbl_fill,
         ..headers.enumerate().map(((i, h)) => {
           let fg = if hl != none and i == hl { cfg.accent } else { cfg.ink }
           text(weight: "bold", fill: fg)[#h]
