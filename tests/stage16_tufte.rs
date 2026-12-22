@@ -627,3 +627,444 @@ fn topic_reference_and_mcp_schema_budget_stay_clean() {
         "MCP schema token count regressed: {tokens} > 595"
     );
 }
+
+#[test]
+fn stage161_layer3_polish_regressions() {
+    // 1. #cols equal-height alignment: (a) 3 cards, (b) 3 hero metrics, (c) card + callout, (d) panel bar-chart + card.
+    // 2. Tuple #grid(columns: (58fr, 42fr)) equal-height alignment: panel bar-chart + card.
+    let eq_doc = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "slate-light", footer: "Equal Height")[
+  #slide(title: "Cols Cards & Metrics")[
+    #cols(gutter: 18pt)[
+      #card(id: "c1", title: "Short")[One line.]
+    ][
+      #card(id: "c2", title: "Medium")[Line one.\ Line two.\ Line three.]
+    ][
+      #card(id: "c3", title: "Tall")[Line one.\ Line two.\ Line three.\ Line four.\ Line five.]
+    ]
+    #v(14pt)
+    #cols(gutter: 18pt)[
+      #metric("67%", label: "Conversion", variant: "hero", id: "m1")
+    ][
+      #metric("$12k", label: "Annual contract value across teams", variant: "hero", id: "m2")
+    ][
+      #metric("$96k", label: "ARR", delta: "+18% MoM", variant: "hero", id: "m3")
+    ]
+  ]
+  #slide(title: "Callout, Bar-Chart & Tuple Grid")[
+    #cols(gutter: 18pt, widths: (55fr, 45fr))[
+      #card(id: "cc1", title: "Context")[Line one.\ Line two.\ Line three.\ Line four.]
+    ][
+      #callout(id: "cc2", tone: "info", title: "Key Note")[Short callout.]
+    ]
+    #v(14pt)
+    #cols(gutter: 18pt, widths: (55fr, 45fr))[
+      #bar-chart(id: "bc1", title: "Throughput", items: ((label: "A", value: 10), (label: "B", value: 40), (label: "C", value: 80)))
+    ][
+      #card(id: "bc2", title: "Takeaway")[Brief summary.]
+    ]
+  ]
+  #slide(title: "Tuple Grid")[
+    #grid(columns: (58fr, 42fr), gutter: 18pt)[
+      #bar-chart(id: "tbc", title: "Growth", items: ((label: "M1", value: 12), (label: "M3", value: 36), (label: "M6", value: 84)))
+    ][
+      #card(id: "tcard", title: "Drivers")[Expansion summary.]
+    ]
+  ]
+  #slide(title: "Stretched Hero Metric")[
+    #cols(gutter: 18pt, widths: (55fr, 45fr))[
+      #bar-chart(id: "mbc", title: "Adoption", items: ((label: "Q1", value: 2), (label: "Q2", value: 5), (label: "Q3", value: 8), (label: "Q4", value: 12)))
+    ][
+      #metric("$144k", label: "Annual recurring revenue", variant: "hero", id: "mh")
+    ]
+  ]
+]
+"##;
+    assert_clean(eq_doc, "stage161 equal-height cols and tuple grid");
+    let comp_eq = compile_source(eq_doc, None).expect("compile eq_doc");
+    assert!(
+        comp_eq.warnings.is_empty(),
+        "eq_doc Typst warnings: {:?}",
+        comp_eq.warnings
+    );
+    let ext_eq = extract_document(&comp_eq.document, Some(&comp_eq.main_source));
+    let find_c = |page_idx: usize, id: &str| {
+        ext_eq.pages[page_idx]
+            .containers
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("missing container {id} on page {}", page_idx + 1))
+    };
+    for (page_idx, ids) in [
+        (0usize, &["c1", "c2", "c3"][..]),
+        (0, &["m1", "m2", "m3"]),
+        (1, &["cc1", "cc2"]),
+        (1, &["bc1", "bc2"]),
+        (2, &["tbc", "tcard"]),
+        (3, &["mbc", "mh"]),
+    ] {
+        let base_y1 = find_c(page_idx, ids[0]).bbox.y1;
+        for id in &ids[1..] {
+            let y1 = find_c(page_idx, id).bbox.y1;
+            assert!(
+                (y1 - base_y1).abs() < 0.5,
+                "expected equal bottom edge on page {} for {ids:?}: {}={base_y1:.2} vs {id}={y1:.2}",
+                page_idx + 1,
+                ids[0]
+            );
+        }
+    }
+    let m_top_offsets: Vec<f64> = [("m1", "67%"), ("m2", "$12k"), ("m3", "$96k")]
+        .iter()
+        .map(|(cid, needle)| {
+            let card_y0 = find_c(0, cid).bbox.y0;
+            let num_y0 = ext_eq.pages[0]
+                .texts
+                .iter()
+                .find(|t| t.text.trim() == *needle)
+                .unwrap_or_else(|| panic!("missing metric numeral {needle}"))
+                .bbox
+                .y0;
+            assert!(
+                num_y0 - card_y0 < 22.0,
+                "expected side-by-side metric {cid} ({needle}) top-aligned near 17pt inset: card_y0={card_y0:.2}, numeral_y0={num_y0:.2}"
+            );
+            num_y0
+        })
+        .collect();
+    assert!(
+        (m_top_offsets[1] - m_top_offsets[2]).abs() < 0.5,
+        "expected $12k and $96k metric numerals top-aligned within 0.5pt: {m_top_offsets:?}"
+    );
+    assert!(
+        (m_top_offsets[0] - m_top_offsets[1]).abs() < 3.5,
+        "expected 67% vs $12k metric numerals aligned within glyph ascent tolerance (3.5pt): {m_top_offsets:?}"
+    );
+    let mh_box = find_c(3, "mh").bbox;
+    let mh_num = ext_eq.pages[3]
+        .texts
+        .iter()
+        .find(|t| t.text.trim() == "$144k")
+        .expect("missing stretched hero numeral $144k");
+    assert!(
+        mh_num.bbox.y0 >= mh_box.y0 + 17.0 + 18.0,
+        "expected stretched hero metric numeral centered below top inset: card_y0={:.2}, numeral_y0={:.2}",
+        mh_box.y0,
+        mh_num.bbox.y0
+    );
+
+    // 3. #table-clean(columns: auto) proportional sizing & mixed cell contents.
+    let tbl_doc = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", theme: "slate-light", footer: "Tables")[
+  #table-clean(
+    headers: ("Code", "Meaning", "Client response"),
+    rows: (
+      ("0", "OK", "Continue immediately with the verified artifact and archive."),
+      ("1", "Error", "Fix source syntax and re-run the strict evaluation pass."),
+      ("2", "Usage", "Correct the CLI arguments or transaction snapshot state."),
+      ("3", "Lint", "Resolve structural diagnostics before exporting final PDF."),
+    ),
+  )
+  #v(10pt)
+  #table-clean(
+    headers: ("Item", "Trend", "Detail"),
+    rows: (
+      ("Latency", sparkline((9, 6, 4, 3), tone: "success"), "Decreasing"),
+      table.hline(),
+      ("Throughput", sparkline((3, 5, 8, 9), tone: "accent"), "Increasing"),
+    ),
+  )
+  #v(10pt)
+  #table-clean(
+    headers: ("Span", "Value"),
+    rows: (
+      table.cell(colspan: 2)[Full-width span row],
+      ("A", "B"),
+    ),
+  )
+  #v(10pt)
+  #table-clean(
+    headers: ("Description", "Count"),
+    rows: (("Text " * 20, metric("1234")),),
+  )
+  #v(10pt)
+  #table-clean(
+    headers: ("Description", "ID"),
+    rows: (("Text " * 36, "12345678" * 4),),
+  )
+  #v(10pt)
+  #table-clean(
+    headers: ("A", "B"),
+    rows: (("X", "Y"), table.footer([F1], [F2])),
+  )
+]
+"##;
+    assert_clean(tbl_doc, "stage161 proportional table-clean");
+    let comp_tbl = compile_source(tbl_doc, None).expect("compile tbl_doc");
+    assert!(
+        comp_tbl.warnings.is_empty(),
+        "tbl_doc Typst warnings: {:?}",
+        comp_tbl.warnings
+    );
+    let ext_tbl = extract_document(&comp_tbl.document, Some(&comp_tbl.main_source));
+    let code_t = ext_tbl.pages[0]
+        .texts
+        .iter()
+        .find(|t| t.text.trim() == "Code")
+        .expect("missing Code header");
+    let meaning_t = ext_tbl.pages[0]
+        .texts
+        .iter()
+        .find(|t| t.text.trim() == "Meaning")
+        .expect("missing Meaning header");
+    let code_col_w = meaning_t.bbox.x0 - code_t.bbox.x0;
+    assert!(
+        code_col_w > 20.0 && code_col_w < 516.0 * 0.22,
+        "expected compact proportional Code column (< {:.1}pt), got {code_col_w:.1}pt (code_x0={:.1}, meaning_x0={:.1})",
+        516.0 * 0.22,
+        code_t.bbox.x0,
+        meaning_t.bbox.x0
+    );
+
+    let styled_tbl_doc = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", theme: "slate-light", footer: "Styled Tables")[
+  #table-clean(
+    headers: ("Description", "ID"),
+    rows: (("Text " * 36, text(size: 12pt, "12345678" * 4)),),
+  )
+  #v(10pt)
+  #table-clean(
+    headers: ("Description", text(size: 12pt, "12345678" * 4)),
+    rows: (("Text " * 36, "ok"),),
+  )
+  #v(10pt)
+  #table-clean(
+    headers: ("Description", "ID"),
+    rows: (("Text " * 36, [Ref: 12345678#strong[12345678]1234567812345678]),),
+  )
+  #v(10pt)
+  #table-clean(
+    headers: ("Description", "ID"),
+    rows: (("Text " * 36, text(size: 12pt)[Ref: #("12345678" * 4)]),),
+  )
+  #v(10pt)
+  #table-clean(
+    headers: ("Code", "Policy"),
+    rows: (("0", [Client's "fast" retry policy handles transient timeouts cleanly without manual work.]),),
+  )
+  #v(10pt)
+  #table-clean(
+    headers: ("Description", "Fallback"),
+    rows: (
+      ("Text " * 20, raw(block: true, "Ref: " + "12345678" * 4)),
+      (none, stack(dir: ltr, [A B], [C D])),
+    ),
+  )
+]
+"##;
+    assert_clean(
+        styled_tbl_doc,
+        "stage161 styled and fail-closed table-clean",
+    );
+    let comp_styled = compile_source(styled_tbl_doc, None).expect("compile styled_tbl_doc");
+    assert!(
+        comp_styled.warnings.is_empty(),
+        "styled_tbl_doc Typst warnings: {:?}",
+        comp_styled.warnings
+    );
+    let ext_styled = extract_document(&comp_styled.document, Some(&comp_styled.main_source));
+    let s_code_t = ext_styled.pages[0]
+        .texts
+        .iter()
+        .find(|t| t.text.trim() == "Code")
+        .expect("missing Code header in styled_tbl_doc");
+    let s_policy_t = ext_styled.pages[0]
+        .texts
+        .iter()
+        .find(|t| t.text.trim() == "Policy")
+        .expect("missing Policy header in styled_tbl_doc");
+    let s_code_col_w = s_policy_t.bbox.x0 - s_code_t.bbox.x0;
+    assert!(
+        s_code_col_w > 20.0 && s_code_col_w < 516.0 * 0.25,
+        "expected compact proportional Code column with smartquote (< {:.1}pt), got {s_code_col_w:.1}pt (code_x0={:.1}, policy_x0={:.1})",
+        516.0 * 0.25,
+        s_code_t.bbox.x0,
+        s_policy_t.bbox.x0
+    );
+
+    // 3b. Multi-row #cols groups rows independently and preserves 1 page.
+    let multi_row_cols = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "slate-light", footer: "Multi-Row Cols")[
+  #slide(title: "Multi-Row Cols")[
+    #cols(widths: (1fr, 1fr))[#card(id: "mr1")[A]][#card(id: "mr2")[B]][#card(id: "mr3")[#block(height: 165pt)[C]]][#card(id: "mr4")[D]]
+  ]
+]
+"##;
+    assert_clean(multi_row_cols, "stage161 multi-row cols");
+    let comp_mr = compile_source(multi_row_cols, None).expect("compile multi_row_cols");
+    assert!(
+        comp_mr.warnings.is_empty(),
+        "multi_row_cols warnings: {:?}",
+        comp_mr.warnings
+    );
+    let ext_mr = extract_document(&comp_mr.document, Some(&comp_mr.main_source));
+    assert_eq!(ext_mr.pages.len(), 1, "expected multi-row cols on 1 page");
+    let find_mr = |id: &str| {
+        ext_mr.pages[0]
+            .containers
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("missing container {id}"))
+    };
+    let (mr1, mr2, mr3, mr4) = (
+        find_mr("mr1"),
+        find_mr("mr2"),
+        find_mr("mr3"),
+        find_mr("mr4"),
+    );
+    assert!(
+        (mr1.bbox.y1 - mr2.bbox.y1).abs() < 0.5,
+        "row 1 bottom mismatch: {} vs {}",
+        mr1.bbox.y1,
+        mr2.bbox.y1
+    );
+    assert!(
+        (mr3.bbox.y1 - mr4.bbox.y1).abs() < 0.5,
+        "row 2 bottom mismatch: {} vs {}",
+        mr3.bbox.y1,
+        mr4.bbox.y1
+    );
+    assert!(
+        mr1.bbox.height() < mr3.bbox.height() - 80.0,
+        "row 1 must stay compact independently of row 2: {} vs {}",
+        mr1.bbox.height(),
+        mr3.bbox.height()
+    );
+
+    // 3c. Nested brief grid inside stretched parent preserves equal inner heights.
+    let nested_brief = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter", theme: "slate-light", footer: "Nested Brief")[
+  #cols[#card[#grid(columns: 2)[#card(id: "na")[A]][#card(id: "nb")[B \ B \ B]]]][#card[C]]
+]
+"##;
+    assert_clean(nested_brief, "stage161 nested brief grid");
+    let comp_nb = compile_source(nested_brief, None).expect("compile nested_brief");
+    assert!(
+        comp_nb.warnings.is_empty(),
+        "nested_brief warnings: {:?}",
+        comp_nb.warnings
+    );
+    let ext_nb = extract_document(&comp_nb.document, Some(&comp_nb.main_source));
+    let na = ext_nb.pages[0]
+        .containers
+        .iter()
+        .find(|c| c.id == "na")
+        .expect("missing na");
+    let nb = ext_nb.pages[0]
+        .containers
+        .iter()
+        .find(|c| c.id == "nb")
+        .expect("missing nb");
+    assert!(
+        (na.bbox.y1 - nb.bbox.y1).abs() < 0.5,
+        "nested brief inner bottom mismatch: {} vs {}",
+        na.bbox.y1,
+        nb.bbox.y1
+    );
+
+    // 4. #cover-slide with aside + 3 long highlights & hero #metric WCAG AA across all 4 themes.
+    for theme in THEMES {
+        let cover_doc = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "{theme}", footer: "Cover Chips")[
+  #cover-slide(
+    kicker: "Seed Pitch",
+    title: "Deterministic documents",
+    subtitle: "Closed-world checks before export.",
+    highlights: (
+      (value: "1 workflow", label: "Write, check, approve, export"),
+      (value: "6 teams", label: "Active pilots · illustrative"),
+      (value: "18 months", label: "Planned runway"),
+    ),
+    aside: [Start with recurring reports and decks. Expand across every document a team ships.],
+  )
+  #slide(title: "Hero Contrast")[
+    #cols(gutter: 18pt)[
+      #metric("67%", label: "Pilot conversion rate", delta: "+12%", variant: "hero")
+    ][
+      #metric("$96k", label: "Annual recurring revenue", context-note: "Run-rate basis", variant: "hero")
+    ]
+  ]
+]
+"##
+        );
+        assert_clean(&cover_doc, &format!("stage161 cover+hero {theme}"));
+        let comp_cov = compile_source(&cover_doc, None).expect("compile cover_doc");
+        assert!(
+            comp_cov.warnings.is_empty(),
+            "cover_doc {theme} warnings: {:?}",
+            comp_cov.warnings
+        );
+        let ext_cov = extract_document(&comp_cov.document, Some(&comp_cov.main_source));
+        assert_eq!(
+            ext_cov.pages.len(),
+            2,
+            "cover+hero {theme} expected 2 pages"
+        );
+    }
+
+    // 5. #slide optical balance preserves OVERFLOW detection and stack([TOP], 1fr, [BOTTOM]).
+    let overflow_slide = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "slate-light")[
+  #slide(title: "Too Tall")[
+    #block(width: 100%, height: 420pt)[Exceeds slide height.]
+  ]
+]
+"##;
+    let mut session = DocSession::new();
+    let res_ov = session.eval(EvalRequest {
+        code: String::from(overflow_slide),
+        strict: true,
+        ..EvalRequest::default()
+    });
+    assert_eq!(
+        res_ov.exit_code,
+        ExitCode::StrictLintFailure,
+        "{}",
+        res_ov.json
+    );
+    assert!(
+        res_ov.json.to_string().contains("OVERFLOW"),
+        "expected OVERFLOW error, got: {}",
+        res_ov.json
+    );
+
+    let flex_slide = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9", theme: "slate-light", footer: "Flex")[
+  #slide(title: "Flex Stack")[
+    #stack(gap: 8pt, [TOPITEM], 1fr, [BOTTOMITEM])
+  ]
+]
+"##;
+    assert_clean(flex_slide, "stage161 slide flex stack");
+    let comp_fx = compile_source(flex_slide, None).expect("compile flex_slide");
+    let ext_fx = extract_document(&comp_fx.document, Some(&comp_fx.main_source));
+    let bottom = ext_fx.pages[0]
+        .texts
+        .iter()
+        .find(|t| t.text.contains("BOTTOMITEM"))
+        .expect("missing BOTTOMITEM");
+    assert!(
+        bottom.bbox.y0 > 350.0,
+        "expected BOTTOMITEM pushed near slide bottom (> 350pt), got y0={:.1}",
+        bottom.bbox.y0
+    );
+}

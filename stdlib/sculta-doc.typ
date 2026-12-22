@@ -31,7 +31,7 @@
   danger_soft: rgb("#fee2e2"),
   hero_bg: rgb("#0f172a"),
   hero_ink: rgb("#f8fafc"),
-  hero_muted: rgb("#cbd5e1"),
+  hero_muted: rgb("#e2e8f0"),
   hero_accent: rgb("#60a5fa"),
   hero_border: rgb("#334155"),
   hero_chip: rgb("#1e293b"),
@@ -42,6 +42,7 @@
 #let _sculta_grid_row = state("sculta-grid-row", (none,))
 #let _sculta_grid_depth = state("sculta-grid-depth", 0)
 #let _ctx_func = (context {}).func()
+#let _seq_func = [a#strong[b]].func()
 #let _is_grid_special(it) = type(it) == content and it.func() in (std.grid.cell, std.grid.hline, std.grid.vline, std.grid.header, std.grid.footer)
 
 #let _page_dims(format) = {
@@ -100,16 +101,21 @@
   }
 }
 
-#let _resolve_grid_panel(cfg, height, row_info, render_panel) = {
+#let _resolve_grid_panel(cfg, height, row_info, render_panel, with_extra: false) = {
+  let emit = (h, tagged, extra) => if with_extra {
+    render_panel(h, tagged, extra)
+  } else {
+    render_panel(h, tagged)
+  }
   if height != auto or row_info == none {
-    render_panel(height, true)
+    emit(height, true, 0pt)
   } else {
     layout(avail => {
       let finite_w = avail.width != float.inf * 1pt and avail.width > 20pt
       if not finite_w {
-        render_panel(auto, true)
+        emit(auto, true, 0pt)
       } else {
-        let nat_h = measure(width: avail.width, render_panel(auto, false)).height
+        let nat_h = measure(width: avail.width, emit(auto, false, 0pt)).height
         [#metadata((grid_loc: row_info.grid_loc, row: row_info.row, cell: row_info.cell, h: nat_h)) <sculta-grid-cell>]
         let row_cells = _query_grid_cells(row_info.grid_loc).filter(m => m.value.row == row_info.row)
         let counts = (:)
@@ -122,14 +128,30 @@
         let min_h = if sibling_hs.len() > 0 { calc.min(..sibling_hs) } else { nat_h }
         let max_h = if sibling_hs.len() > 0 { calc.max(..sibling_hs) } else { nat_h }
         let is_brief = cfg.format == "letter" or cfg.format == "a4"
-        let remaining_h = _remaining_page_height(cfg, avail.height)
-        let fits_page = if is_brief { max_h <= remaining_h - 4pt } else { max_h <= avail.height }
-        let stretch_h = if all_single_panel and max_h > 0pt and fits_page and (max_h - min_h) <= 140pt {
+        let pg_h = _page_dims(cfg.format).height
+        let footer_reserve = if is_brief {
+          if cfg.min_font <= 9.5pt { 26pt } else { cfg.min_font * 1.5 + 14pt }
+        } else {
+          0pt
+        }
+        let page_remaining = pg_h - cfg.safe_margin - footer_reserve - here().position().y
+        let fits_page = if is_brief {
+          max_h <= avail.height + 0.5pt and max_h <= page_remaining - 4pt
+        } else {
+          max_h <= avail.height + 0.5pt
+        }
+        let max_delta = if is_brief { 140pt } else { 180pt }
+        let stretch_h = if all_single_panel and max_h > 0pt and fits_page and (max_h - min_h) <= max_delta {
           max_h
         } else {
           auto
         }
-        render_panel(stretch_h, true)
+        let extra_h = if stretch_h != auto {
+          calc.max(0pt, stretch_h - nat_h)
+        } else {
+          0pt
+        }
+        emit(stretch_h, true, extra_h)
       }
     })
   }
@@ -165,6 +187,151 @@
   }
 }
 
+#let _contains_panel(item) = {
+  if type(item) != content {
+    false
+  } else if item.func() == metadata and item.at("label", default: none) == <sculta-panel> {
+    true
+  } else if item.has("children") {
+    item.children.any(_contains_panel)
+  } else if item.has("body") {
+    _contains_panel(item.body)
+  } else {
+    false
+  }
+}
+
+#let _has_breakable_space(item) = {
+  if type(item) == str {
+    item.match(regex("[ \\t\\n\\r]")) != none
+  } else if type(item) == content {
+    let f = item.func()
+    if f in (box, image, line, rect, circle, ellipse, polygon, curve) {
+      false
+    } else if item == [ ] or item == linebreak() or item == parbreak() {
+      true
+    } else if item.has("text") and type(item.text) == str {
+      item.text.match(regex("[ \\t\\n\\r]")) != none
+    } else if item.has("children") {
+      item.children.any(_has_breakable_space)
+    } else if item.has("body") {
+      _has_breakable_space(item.body)
+    } else if item.has("child") {
+      _has_breakable_space(item.child)
+    } else {
+      false
+    }
+  } else {
+    false
+  }
+}
+
+#let _br_wrap_atom(atom, m) = if m == "strong" {
+  strong(atom)
+} else if m == "emph" {
+  emph(atom)
+} else {
+  atom
+}
+
+#let _br_flush_cur(runs, cur) = if cur.len() > 0 {
+  (runs: runs + (cur.fold([], (acc, x) => [#acc#x]),), cur: ())
+} else {
+  (runs: runs, cur: ())
+}
+
+#let _br_append_text(s, m, runs, cur, is_raw: false) = {
+  let parts = s.split(regex("[ \\t\\n\\r]+"))
+  let cur_runs = runs
+  let cur_buf = cur
+  for (idx, part) in parts.enumerate() {
+    if idx > 0 {
+      let flushed = _br_flush_cur(cur_runs, cur_buf)
+      cur_runs = flushed.runs
+      cur_buf = flushed.cur
+    }
+    if part != "" {
+      let atom = if is_raw { raw(part) } else { part }
+      cur_buf.push(_br_wrap_atom(atom, m))
+    }
+  }
+  (ok: true, runs: cur_runs, cur: cur_buf)
+}
+
+#let _collect_breakable_runs_walk(node, m, runs, cur) = {
+  if type(node) == str {
+    _br_append_text(node, m, runs, cur)
+  } else if type(node) == content {
+    if node == [ ] or node == linebreak() or node == parbreak() {
+      let flushed = _br_flush_cur(runs, cur)
+      (ok: true, runs: flushed.runs, cur: flushed.cur)
+    } else {
+      let f = node.func()
+      if f == raw and not node.at("block", default: false) and node.has("text") and type(node.text) == str and not node.has("lang") and not node.has("tab-size") {
+        _br_append_text(node.text, m, runs, cur, is_raw: true)
+      } else if f == strong and node.has("body") and not node.has("delta") {
+        if m == "plain" {
+          _collect_breakable_runs_walk(node.body, "strong", runs, cur)
+        } else {
+          (ok: false, runs: (), cur: ())
+        }
+      } else if f == emph and node.has("body") {
+        if m == "plain" {
+          _collect_breakable_runs_walk(node.body, "emph", runs, cur)
+        } else {
+          (ok: false, runs: (), cur: ())
+        }
+      } else if f == smartquote {
+        cur.push(_br_wrap_atom(node, m))
+        (ok: true, runs: runs, cur: cur)
+      } else if f in (box, image, line, rect, circle, ellipse, polygon, curve) {
+        cur.push(_br_wrap_atom(node, m))
+        (ok: true, runs: runs, cur: cur)
+      } else if f == text and node.has("text") and type(node.text) == str {
+        _br_append_text(node.text, m, runs, cur)
+      } else if f == _seq_func and node.has("children") {
+        let st = (ok: true, runs: runs, cur: cur)
+        for ch in node.children {
+          st = _collect_breakable_runs_walk(ch, m, st.runs, st.cur)
+          if not st.ok {
+            return st
+          }
+        }
+        st
+      } else {
+        (ok: false, runs: (), cur: ())
+      }
+    }
+  } else {
+    (ok: false, runs: (), cur: ())
+  }
+}
+
+#let _collect_breakable_runs(item, mode: "plain") = {
+  let res = _collect_breakable_runs_walk(item, mode, (), ())
+  if not res.ok {
+    (ok: false, runs: ())
+  } else {
+    let flushed = _br_flush_cur(res.runs, res.cur)
+    (ok: true, runs: flushed.runs)
+  }
+}
+
+#let _cell_min_width_sound(raw_item, rendered_item, wrap_cell) = {
+  if not _has_breakable_space(raw_item) {
+    (ok: true, width: measure([#rendered_item]).width)
+  } else {
+    let res = _collect_breakable_runs(raw_item)
+    if not res.ok {
+      (ok: false, width: 0pt)
+    } else if res.runs.len() == 0 {
+      (ok: true, width: 0pt)
+    } else {
+      (ok: true, width: calc.max(..res.runs.map(r => measure(wrap_cell(r)).width)))
+    }
+  }
+}
+
 #let _theme_tokens(theme) = {
   if theme == "slate-dark" {
     (
@@ -186,7 +353,7 @@
       danger_soft: rgb("#3f171a"),
       hero_bg: rgb("#172a46"),
       hero_ink: rgb("#f8fafc"),
-      hero_muted: rgb("#cbd5e1"),
+      hero_muted: rgb("#e2e8f0"),
       hero_accent: rgb("#93c5fd"),
       hero_border: rgb("#3b82f6"),
       hero_chip: rgb("#0f172a"),
@@ -212,7 +379,7 @@
       danger_soft: rgb("#fee2e2"),
       hero_bg: rgb("#1c1917"),
       hero_ink: rgb("#faf8f5"),
-      hero_muted: rgb("#d6cfc2"),
+      hero_muted: rgb("#e7e5e4"),
       hero_accent: rgb("#a5b4fc"),
       hero_border: rgb("#44403c"),
       hero_chip: rgb("#292524"),
@@ -238,7 +405,7 @@
       danger_soft: rgb("#3a1521"),
       hero_bg: rgb("#0e2b40"),
       hero_ink: rgb("#f1f5f9"),
-      hero_muted: rgb("#cbd5e1"),
+      hero_muted: rgb("#e2e8f0"),
       hero_accent: rgb("#7dd3fc"),
       hero_border: rgb("#38bdf8"),
       hero_chip: rgb("#070d19"),
@@ -264,7 +431,7 @@
       danger_soft: rgb("#fee2e2"),
       hero_bg: rgb("#0f172a"),
       hero_ink: rgb("#f8fafc"),
-      hero_muted: rgb("#cbd5e1"),
+      hero_muted: rgb("#e2e8f0"),
       hero_accent: rgb("#60a5fa"),
       hero_border: rgb("#334155"),
       hero_chip: rgb("#1e293b"),
@@ -275,7 +442,7 @@
 
 #let _format_defaults(format) = {
   if format == "deck-16x9" or format == "deck-4x3" {
-    (floor: 11pt, body: 13.5pt, margin: 36pt, title: if format == "deck-16x9" { 27pt } else { 25pt }, cover: if format == "deck-16x9" { 44pt } else { 36pt }, metric: 32pt)
+    (floor: 11pt, body: 13.5pt, margin: 36pt, title: if format == "deck-16x9" { 27pt } else { 25pt }, cover: if format == "deck-16x9" { 46pt } else { 36pt }, metric: 32pt)
   } else if format == "poster-a1" {
     (floor: 14pt, body: 19pt, margin: 56pt, title: 46pt, cover: 52pt, metric: 42pt)
   } else {
@@ -831,7 +998,7 @@
           },
         )
       }
-      #block(width: 100%, above: calc.max(8pt, h_sz * 0.40), below: calc.max(10pt, h_sz * 0.40))[
+      #block(width: 100%, above: calc.max(8pt, h_sz * 0.40), below: calc.max(11pt, h_sz * 0.44))[
         #set par(leading: 0.62em)
         #text(font: ("IBM Plex Serif", "IBM Plex Sans"), size: h_sz, weight: "bold", fill: title_col, title)
       ]
@@ -876,12 +1043,12 @@
     }
     let accent_cycle = (cfg.accent, cfg.accent_2, cfg.ink)
     let compact_highlights = is_landscape and highlight_items.len() <= 2
-    let hl_val_sz = if compact_highlights { 32pt } else if is_landscape { 28pt } else { 22pt }
-    let hl_inset = if compact_highlights { (x: 18pt, y: 18pt) } else if is_landscape { (x: 18pt, y: 14pt) } else { (x: 14pt, y: 10pt) }
-    let hl_label_sz = calc.max(defaults.body - 1pt, floor_sz)
+    let hl_val_sz = if compact_highlights { 34pt } else if is_landscape { 31pt } else { 22pt }
+    let hl_inset = if compact_highlights { (x: 18pt, y: 17pt) } else if is_landscape { (x: 18pt, y: 15pt) } else { (x: 14pt, y: 10pt) }
+    let hl_label_sz = calc.max(defaults.body, floor_sz)
     let hl_inner_gap = if compact_highlights { 12pt } else if is_landscape { 10pt } else { 8pt }
-    let hl_gap = if compact_highlights { 16pt } else if is_landscape { 12pt } else { 10pt }
-    let cover_subtitle_sz = calc.max(defaults.body + 2.5pt, floor_sz)
+    let hl_gap = if compact_highlights { 16pt } else if is_landscape { 14pt } else { 10pt }
+    let cover_subtitle_sz = calc.max(defaults.body + 3pt, floor_sz)
     let render_highlight_card = (i, item) => {
       let item_tone = if type(item) == dictionary { item.at("tone", default: auto) } else { auto }
       let item_accent = if item_tone == auto { accent_cycle.at(calc.rem(i, 3)) } else { _tone_pair(cfg, item_tone).fg }
@@ -925,11 +1092,11 @@
       badge(chip_content, tone: "neutral")
     }
     _slide-scope("section-page", id, footer_meta: (left: left_meta, right_prefix: version_date, show_page_num: page-num), {
-      v(1fr)
+      v(0.55fr)
       if is_landscape and (aside != none or highlight_items.len() > 0) {
         std.grid(
-          columns: (58fr, 42fr),
-          column-gutter: 28pt,
+          columns: if aside != none { (58fr, 42fr) } else { (64fr, 36fr) },
+          column-gutter: 32pt,
           align: horizon,
           [
             #block(width: 48pt, height: 3.5pt, radius: 2pt, fill: cfg.accent)
@@ -943,26 +1110,37 @@
               )
               v(calc.max(12pt, defaults.cover * 0.42))
             }
-            #block(width: 100%, above: 0pt, below: calc.max(12pt, defaults.cover * 0.42))[
+            #block(width: 100%, above: 0pt, below: calc.max(18pt, defaults.cover * 0.48))[
               #set par(leading: 0.62em)
               #text(size: defaults.cover, weight: "bold", fill: cfg.ink, title)
             ]
             #if subtitle != none {
-              set par(leading: 0.72em)
-              text(size: cover_subtitle_sz, fill: cfg.muted, subtitle)
+              block(width: 100%, above: 0pt, below: 0pt)[
+                #set par(leading: 0.75em)
+                #text(size: cover_subtitle_sz, fill: cfg.muted, subtitle)
+              ]
             }
             #if aside != none and highlight_items.len() > 0 {
-              v(16pt)
-              std.grid(
-                columns: highlight_items.map(_ => auto),
-                column-gutter: 8pt,
-                row-gutter: 8pt,
-                ..highlight_items.map(render_chip),
-              )
+              block(width: 100%, above: 16pt)[
+                #set par(leading: 0.9em)
+                #for (i, item) in highlight_items.enumerate() {
+                  if i > 0 { [#h(4pt) ] }
+                  box(inset: (bottom: 4pt), render_chip(item))
+                }
+              ]
             }
           ],
           if aside != none {
-            aside
+            if _is_single_cell_item(aside) {
+              aside
+            } else {
+              block(
+                width: 100%,
+                inset: (left: 18pt, y: 10pt),
+                stroke: (left: 2.5pt + cfg.divider),
+                aside,
+              )
+            }
           } else {
             std.stack(
               dir: ttb,
@@ -986,13 +1164,13 @@
             )
             v(calc.max(12pt, defaults.cover * 0.42))
           }
-          #block(width: 100%, above: 0pt, below: calc.max(12pt, defaults.cover * 0.42))[
+          #block(width: 100%, above: 0pt, below: calc.max(18pt, defaults.cover * 0.48))[
             #set par(leading: 0.62em)
             #text(size: defaults.cover, weight: "bold", fill: cfg.ink, title)
           ]
           #if subtitle != none {
-            block(width: 92%)[
-              #set par(leading: 0.72em)
+            block(width: 92%, above: 0pt, below: 0pt)[
+              #set par(leading: 0.75em)
               #text(size: cover_subtitle_sz, fill: cfg.muted, subtitle)
             ]
           }
@@ -1018,7 +1196,7 @@
           }
         }
       }
-      v(1.1fr)
+      v(1fr)
     })
   }
 }
@@ -1043,7 +1221,7 @@
         ]
       }
       if title != none {
-        block(width: 100%, above: 0pt, below: calc.max(9pt, defaults.title * 0.40))[
+        block(width: 100%, above: 0pt, below: calc.max(10pt, defaults.title * 0.42))[
           #set par(leading: 0.62em)
           #text(size: defaults.title, weight: "bold", fill: cfg.ink, title)
         ]
@@ -1054,9 +1232,17 @@
           ]
         }
         block(width: 100%, height: 1.5pt, fill: cfg.divider, align(left, block(width: 64pt, height: 1.5pt, fill: cfg.accent)))
-        v(12pt)
+        if cfg.format == "deck-16x9" or cfg.format == "deck-4x3" {
+          v(22pt)
+          v(0.015fr)
+        } else {
+          v(12pt)
+        }
       }
       body
+      if title != none and (cfg.format == "deck-16x9" or cfg.format == "deck-4x3") {
+        v(0.065fr)
+      }
     })
   }
 }
@@ -1088,29 +1274,10 @@
   })
 }
 
-#let cols(gutter: 18pt, widths: auto, id: none, ..children) = {
-  _tag(id, "cols")
-  let items = children.pos()
-  let col_spec = if widths == auto {
-    items.map(_ => 1fr)
-  } else {
-    // Convert ratio percentages (e.g. (55%, 45%)) to fractional units so column-gutter
-    // never pushes the row past the right safe margin.
-    widths.map(w => if type(w) == ratio { (w / 1%) * 1fr } else { w })
-  }
-  std.grid(
-    columns: col_spec,
-    column-gutter: gutter,
-    ..items.map(it => _with_grid_row(none, it)),
-  )
-}
-
-#let grid(columns: 2, gutter: 14pt, row-gutter: 14pt, equal-height: auto, id: none, ..children) = {
-  _tag(id, "grid")
-  let items = children.pos()
+#let _equal_height_grid(col_spec, col_count, gutter, row_gutter, equal_height, items) = {
   let has_special = items.any(_is_grid_special)
-  let has_panel_row = not has_special and equal-height != false and type(columns) == int and columns >= 2 and items.len() >= 2 and range(calc.ceil(items.len() / columns)).any(r => {
-    let row_items = items.slice(r * columns, calc.min((r + 1) * columns, items.len()))
+  let has_panel_row = not has_special and equal_height != false and type(col_count) == int and col_count >= 2 and items.len() >= 2 and range(calc.ceil(items.len() / col_count)).any(r => {
+    let row_items = items.slice(r * col_count, calc.min((r + 1) * col_count, items.len()))
     row_items.filter(_is_single_cell_item).len() >= 2
   })
   if has_panel_row {
@@ -1118,18 +1285,18 @@
       let depth = _sculta_grid_depth.get()
       if depth > 2 {
         std.grid(
-          columns: columns,
+          columns: col_spec,
           column-gutter: gutter,
-          row-gutter: row-gutter,
+          row-gutter: row_gutter,
           ..items.map(it => _with_grid_row(none, it)),
         )
       } else {
         let grid_loc = here()
-        let num_rows = calc.ceil(items.len() / columns)
+        let num_rows = calc.ceil(items.len() / col_count)
         let tagged = ()
         for r in range(num_rows) {
-          let start = r * columns
-          let stop = calc.min(start + columns, items.len())
+          let start = r * col_count
+          let stop = calc.min(start + col_count, items.len())
           let row_items = items.slice(start, stop)
           if row_items.len() >= 2 {
             for (c, it) in row_items.enumerate() {
@@ -1146,21 +1313,47 @@
           }
         }
         [#std.grid(
-          columns: columns,
+          columns: col_spec,
           column-gutter: gutter,
-          row-gutter: row-gutter,
+          row-gutter: row_gutter,
           ..tagged,
         )#metadata(grid_loc)<sculta-grid-end>]
       }
     }#_sculta_grid_depth.update(d => calc.max(0, d - 1))]
   } else {
     std.grid(
-      columns: columns,
+      columns: col_spec,
       column-gutter: gutter,
-      row-gutter: row-gutter,
+      row-gutter: row_gutter,
       ..items.map(it => _with_grid_row(none, it)),
     )
   }
+}
+
+#let cols(gutter: 18pt, widths: auto, equal-height: auto, id: none, ..children) = {
+  _tag(id, "cols")
+  let items = children.pos()
+  let col_spec = if widths == auto {
+    items.map(_ => 1fr)
+  } else {
+    // Convert ratio percentages (e.g. (55%, 45%)) to fractional units so column-gutter
+    // never pushes the row past the right safe margin.
+    widths.map(w => if type(w) == ratio { (w / 1%) * 1fr } else { w })
+  }
+  _equal_height_grid(col_spec, col_spec.len(), gutter, 0pt, equal-height, items)
+}
+
+#let grid(columns: 2, gutter: 14pt, row-gutter: 14pt, equal-height: auto, id: none, ..children) = {
+  _tag(id, "grid")
+  let items = children.pos()
+  let col_count = if type(columns) == int {
+    columns
+  } else if type(columns) == array {
+    columns.len()
+  } else {
+    0
+  }
+  _equal_height_grid(columns, col_count, gutter, row-gutter, equal-height, items)
 }
 
 #let stack(gap: 12pt, dir: ttb, id: none, ..children) = {
@@ -1292,25 +1485,28 @@
   if parts.len() > 0 { parts.join(" · ") } else { none }
 }
 
-#let _tufte_panel_wrap(cfg, is_tufte, panel_inset, id, role, body) = {
+#let _tufte_panel_wrap(cfg, is_tufte, panel_inset, id, role, height: auto, tagged: true, body) = {
   if is_tufte {
     block(
       width: 100%,
+      height: height,
       inset: (top: 8pt, bottom: 6pt, x: 0pt),
       stroke: (top: 1.5pt + cfg.ink),
     )[
-      #_container_tag(id, role)
+      #if tagged { _container_tag(id, role) }
       #body
     ]
   } else {
     block(
       width: 100%,
+      height: height,
+      breakable: height == auto,
       inset: panel_inset,
       radius: 6pt,
       fill: cfg.surface,
       stroke: 0.75pt + cfg.border,
     )[
-      #_container_tag(id, role)
+      #if tagged { _container_tag(id, role) }
       #body
     ]
   }
@@ -1384,21 +1580,22 @@
     let lbl_col = if is_hero { cfg.hero_muted } else { cfg.muted }
     let delta_tone = if is_hero { "hero" } else { tone }
     let floor_sz = calc.max(defaults.floor, cfg.min_font)
-    let label_sz = calc.max(defaults.body - 1.5pt, floor_sz)
+    let label_sz = calc.max(defaults.body - 0.5pt, floor_sz)
     let prov = _tufte_provenance(denominator: denominator, source: source)
     let spacing = if cfg.format == "poster-a1" { 14pt } else if cfg.format == "deck-16x9" or cfg.format == "deck-4x3" { 8pt } else { 6pt }
+    let metric_inset = if cfg.format == "deck-16x9" or cfg.format == "deck-4x3" { (x: 14pt, y: 14pt) } else { 12pt }
     let inner = std.stack(
       dir: ttb,
       spacing: spacing,
       text(size: defaults.metric, weight: "bold", fill: val_col, _tufte_num(value)),
-      ..if label != "" { (text(size: label_sz, fill: lbl_col, label),) } else { () },
+      ..if label != "" { (text(size: label_sz, weight: if is_hero { "medium" } else { "regular" }, fill: lbl_col, label),) } else { () },
       ..if sparkline != none { (sparkline,) } else { () },
       ..if delta != none { (badge(_tufte_num(delta), tone: delta_tone),) } else { () },
       ..if context-note != none { (text(size: floor_sz, fill: lbl_col, _tufte_num(context-note)),) } else { () },
       ..if prov != none { (text(size: floor_sz, fill: lbl_col, _tufte_num(prov)),) } else { () },
     )
     let row_info = _sculta_grid_row.get().last()
-    let render_panel = (h, tagged) => if is_tufte {
+    let render_panel = (h, tagged, extra_h) => if is_tufte {
       block(
         width: 100%,
         height: h,
@@ -1410,6 +1607,11 @@
         #inner
       ]
     } else {
+      let panel_body = if extra_h >= 36pt {
+        pad(top: extra_h / 2, inner)
+      } else {
+        inner
+      }
       _accent_panel(
         id,
         "metric",
@@ -1419,17 +1621,16 @@
         edge: "top",
         strip: 3pt,
         height: h,
-        inset: 12pt,
+        inset: metric_inset,
         breakable: false,
         tagged: tagged,
-        inner,
+        panel_body,
       )
     }
-    _resolve_grid_panel(cfg, height, row_info, render_panel)
+    _resolve_grid_panel(cfg, height, row_info, render_panel, with_extra: true)
   }]
 
-#let callout(tone: "info", title: none, variant: "panel", id: none, body) = {
-  context {
+#let callout(tone: "info", title: none, variant: "panel", height: auto, id: none, body) = [#metadata("sculta-panel")<sculta-panel>#context {
     let cfg = _sculta_state.get()
     let is_hero = variant == "hero"
     let pair = _tone_pair(cfg, tone)
@@ -1437,16 +1638,8 @@
     let fill_col = if is_hero { cfg.hero_bg } else { pair.bg }
     let border_col = if is_hero { cfg.hero_border } else { cfg.border }
     let title_col = if is_hero { cfg.hero_accent } else { pair.fg }
-    _accent_panel(
-      id,
-      "callout",
-      fill: fill_col,
-      border: 0.5pt + border_col,
-      accent: accent_col,
-      edge: "left",
-      strip: 3.5pt,
-      inset: 12pt,
-    )[
+    let row_info = _sculta_grid_row.get().last()
+    let inner = [
       #if title != none {
         text(weight: "bold", fill: title_col, title)
         v(4pt)
@@ -1459,8 +1652,22 @@
         }
       })
     ]
-  }
-}
+    let render_panel = (h, tagged) => _accent_panel(
+      id,
+      "callout",
+      fill: fill_col,
+      border: 0.5pt + border_col,
+      accent: accent_col,
+      edge: "left",
+      strip: 3.5pt,
+      height: h,
+      inset: 12pt,
+      breakable: h == auto,
+      tagged: tagged,
+      inner,
+    )
+    _resolve_grid_panel(cfg, height, row_info, render_panel)
+  }]
 
 #let bar-chart(
   items: (),
@@ -1473,9 +1680,10 @@
   denominator: none,
   variant: "panel",
   min-sliver: false,
+  height: auto,
   id: none,
 ) = {
-  context {
+  let _render_bar_chart = () => context {
     let cfg = _sculta_state.get()
     let defaults = _format_defaults(cfg.format)
     let is_deck = cfg.format == "deck-16x9" or cfg.format == "deck-4x3"
@@ -1554,7 +1762,8 @@
     let row_gap = if is_deck { 10pt } else { 8pt }
     let panel_inset = if is_deck { 14pt } else { 12pt }
     let show_rail = is_tufte or ref_obj != none or unit != "" or has_sliver or prov != none
-    _tufte_panel_wrap(cfg, is_tufte, panel_inset, id, "bar-chart")[
+    let row_info = _sculta_grid_row.get().last()
+    let chart_inner = [
       #if title != none {
         text(size: calc.max(defaults.body + 1pt, label_sz), weight: "bold", fill: cfg.ink, title)
         v(8pt)
@@ -1669,6 +1878,17 @@
         text(size: label_sz, fill: cfg.muted, _tufte_num(prov))
       }
     ]
+    let render_panel = (h, tagged) => _tufte_panel_wrap(cfg, is_tufte, panel_inset, id, "bar-chart", height: h, tagged: tagged, chart_inner)
+    if is_tufte {
+      render_panel(height, true)
+    } else {
+      _resolve_grid_panel(cfg, height, row_info, render_panel)
+    }
+  }
+  if variant != "tufte" {
+    [#metadata("sculta-panel")<sculta-panel>#_render_bar_chart()]
+  } else {
+    _render_bar_chart()
   }
 }
 
@@ -2339,7 +2559,7 @@
         auto
       }
       let card_breakable = card_h == auto
-      let content = cols(gutter: gutter)[
+      let content = cols(gutter: gutter, equal-height: false)[
         #card(title: left-title, accent: "danger", height: card_h, breakable: card_breakable, left)
       ][
         #card(title: right-title, accent: "success", height: card_h, breakable: card_breakable, right)
@@ -2378,7 +2598,8 @@
     }
     let num_col_list = if type(num-cols) == array { num-cols } else { () }
     let flat_cells = rows.flatten()
-    let data_cell_count = flat_cells.filter(c => not (type(c) == content and (c.func() == table.hline or c.func() == table.vline))).len()
+    let is_non_data = c => type(c) == content and c.func() in (table.hline, table.vline, table.header, table.footer)
+    let data_cell_count = flat_cells.filter(c => not is_non_data(c)).len()
     let data_row_count = if col_count > 0 { calc.ceil(data_cell_count / col_count) } else { 0 }
     let last_y = (if has_headers { 1 } else { 0 }) + data_row_count - 1
     let body_cells = if (hl == none and num_col_list.len() == 0) or col_count <= 0 {
@@ -2387,7 +2608,7 @@
       let out = ()
       let col_idx = 0
       for c in flat_cells {
-        if type(c) == content and (c.func() == table.hline or c.func() == table.vline) {
+        if is_non_data(c) {
           out.push(c)
         } else {
           let ci = calc.rem(col_idx, col_count)
@@ -2460,21 +2681,180 @@
         cfg.bg
       }
     }
+    let hdr_nodes = headers.enumerate().map(((i, h)) => {
+      let fg = if hl != none and i == hl { cfg.accent } else { cfg.ink }
+      text(weight: "bold", fill: fg)[#h]
+    })
+    let has_table_structural = flat_cells.any(c => type(c) == content and c.func() in (table.cell, table.header, table.footer))
+    let has_panel_cell = headers.any(_contains_panel) or flat_cells.any(_contains_panel)
+    let auto_proportional = columns == auto and has_headers and col_count >= 2 and not has_table_structural and not has_panel_cell
+    let render_table = spec => table(
+      columns: spec,
+      align: tbl_align,
+      inset: tbl_inset,
+      stroke: tbl_stroke,
+      fill: tbl_fill,
+      ..hdr_nodes,
+      ..body_cells,
+    )
     block(width: 100%, inset: (y: 4pt))[
       #_container_tag(id, "table-clean")
       #set text(fill: cfg.ink)
-      #table(
-        columns: col_spec,
-        align: tbl_align,
-        inset: tbl_inset,
-        stroke: tbl_stroke,
-        fill: tbl_fill,
-        ..headers.enumerate().map(((i, h)) => {
-          let fg = if hl != none and i == hl { cfg.accent } else { cfg.ink }
-          text(weight: "bold", fill: fg)[#h]
-        }),
-        ..body_cells,
-      )
+      #_with_grid_row(none, if auto_proportional {
+        layout(avail => {
+          if avail.width == float.inf * 1pt or avail.width <= 60pt {
+            render_table(headers.map(_ => 1fr))
+          } else {
+            let pad_w = tbl_inset.x * 2 + 6pt
+            let raw_data_cells = flat_cells.filter(c => not is_non_data(c))
+            let hdr_ws = ()
+            let hdr_mins = ()
+            let fallback_equal = false
+            for i in range(headers.len()) {
+              let hw_free = measure(hdr_nodes.at(i)).width
+              let hw_bound = measure(width: avail.width, hdr_nodes.at(i)).width
+              if hw_bound > hw_free + 2pt {
+                fallback_equal = true
+                break
+              }
+              hdr_ws.push(hw_free + pad_w)
+              let hres = _cell_min_width_sound(
+                headers.at(i),
+                hdr_nodes.at(i),
+                r => {
+                  let fg = if hl != none and i == hl { cfg.accent } else { cfg.ink }
+                  text(weight: "bold", fill: fg)[#r]
+                },
+              )
+              if not hres.ok {
+                fallback_equal = true
+                break
+              }
+              hdr_mins.push(hres.width + pad_w)
+            }
+            let max_ws = hdr_ws
+            let min_ws = if fallback_equal {
+              ()
+            } else {
+              range(col_count).map(i => calc.max(
+                calc.min(calc.max(hdr_ws.at(i), 36pt), avail.width * 0.35),
+                hdr_mins.at(i),
+              ))
+            }
+            let ci = 0
+            if not fallback_equal {
+              for c in body_cells {
+                if not is_non_data(c) {
+                  let col_i = calc.rem(ci, col_count)
+                  let raw_c = raw_data_cells.at(ci)
+                  let cw_free = measure([#c]).width
+                  let cw_bound = measure(width: avail.width, [#c]).width
+                  if cw_bound > cw_free + 2pt {
+                    fallback_equal = true
+                    break
+                  }
+                  let wrap_cell = r => {
+                    let f = if col_i in num_col_list { _tufte_num(r) } else { r }
+                    if hl != none and col_i == hl {
+                      text(weight: "bold", fill: cfg.ink)[#f]
+                    } else {
+                      f
+                    }
+                  }
+                  let cres = _cell_min_width_sound(raw_c, c, wrap_cell)
+                  if not cres.ok {
+                    fallback_equal = true
+                    break
+                  }
+                  let cw_min = cres.width + pad_w
+                  if cw_min > min_ws.at(col_i) {
+                    min_ws = min_ws.slice(0, col_i) + (cw_min,) + min_ws.slice(col_i + 1)
+                  }
+                  let cw = calc.max(cw_free + pad_w, cw_min)
+                  if cw > max_ws.at(col_i) {
+                    max_ws = max_ws.slice(0, col_i) + (cw,) + max_ws.slice(col_i + 1)
+                  }
+                  ci += 1
+                }
+              }
+            }
+            if fallback_equal {
+              render_table(headers.map(_ => 1fr))
+            } else {
+              let eff_ws = range(col_count).map(i => calc.max(max_ws.at(i), min_ws.at(i)))
+              let total_eff = eff_ws.fold(0pt, (a, b) => a + b)
+              let w_out = if total_eff > 0pt and total_eff <= avail.width {
+                let surplus = avail.width - total_eff
+                eff_ws.map(mw => mw + surplus * (mw / total_eff))
+              } else {
+                let even_cap = avail.width / col_count
+                let hard_cap = avail.width * 0.28
+                let is_compact = eff_ws.map(mw => mw <= even_cap and mw <= hard_cap)
+                let compact_count = is_compact.filter(x => x).len()
+                let flex_count = col_count - compact_count
+                let compact_sum = range(col_count).filter(i => is_compact.at(i)).fold(0pt, (a, i) => a + eff_ws.at(i))
+                let flex_min_sum = range(col_count).filter(i => not is_compact.at(i)).fold(0pt, (a, i) => a + min_ws.at(i))
+                let distribute_weighted = (indices, budget) => {
+                  let min_sum = indices.fold(0pt, (a, i) => a + min_ws.at(i))
+                  let res = (:)
+                  if min_sum >= budget and min_sum > 0pt {
+                    for i in indices {
+                      res.insert(str(i), budget * (min_ws.at(i) / min_sum))
+                    }
+                  } else {
+                    let active = indices
+                    let rem_budget = budget
+                    for _ in range(indices.len()) {
+                      if active.len() == 0 {
+                        break
+                      }
+                      let weights = active.map(i => calc.sqrt(calc.max(1.0, eff_ws.at(i).pt())))
+                      let w_sum = weights.fold(0.0, (a, b) => a + b)
+                      let next_active = ()
+                      let pinned_this_round = 0pt
+                      let pinned_any = false
+                      for (k, i) in active.enumerate() {
+                        let raw_w = if w_sum > 0.0 {
+                          rem_budget * (weights.at(k) / w_sum)
+                        } else {
+                          rem_budget / active.len()
+                        }
+                        if raw_w < min_ws.at(i) {
+                          res.insert(str(i), min_ws.at(i))
+                          pinned_this_round += min_ws.at(i)
+                          pinned_any = true
+                        } else {
+                          next_active.push((i, raw_w))
+                        }
+                      }
+                      if not pinned_any {
+                        for (i, raw_w) in next_active {
+                          res.insert(str(i), raw_w)
+                        }
+                        break
+                      }
+                      rem_budget = calc.max(0pt, rem_budget - pinned_this_round)
+                      active = next_active.map(((i, _)) => i)
+                    }
+                  }
+                  res
+                }
+                if compact_count > 0 and flex_count > 0 and compact_sum + flex_min_sum <= avail.width {
+                  let flex_idxs = range(col_count).filter(i => not is_compact.at(i))
+                  let flex_map = distribute_weighted(flex_idxs, avail.width - compact_sum)
+                  range(col_count).map(i => if is_compact.at(i) { eff_ws.at(i) } else { flex_map.at(str(i)) })
+                } else {
+                  let all_map = distribute_weighted(range(col_count), avail.width)
+                  range(col_count).map(i => all_map.at(str(i)))
+                }
+              }
+              render_table(w_out.map(w => calc.max(1.0, w.pt()) * 1fr))
+            }
+          }
+        })
+      } else {
+        render_table(col_spec)
+      })
     ]
   }
 }

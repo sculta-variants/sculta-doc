@@ -1189,10 +1189,10 @@ pub fn topic_reference(topic: &str) -> Value {
             "workflow": "Write full doc -> eval(out:[\"output.pdf\",\"proof_grid.png\"],pages:\"grid\"). CLI eval is strict (--strict is a no-op). View proof_grid.png once; if ok=true, pages match, and clean, stop. Use targeted edits, not rewrites.",
             "quick_api": "Themes: slate-light,slate-dark,editorial-light,midnight-dark. doc-setup(format:,theme:,min_font:,body_font:,version:,status:,date:,footer:), doc-header, cover-slide, slide, section-page, cols, grid, stack, card(variant:\"panel\"|\"flat\"|\"hero\"), metric(val,label:,delta:,context-note:,denominator:,source:,sparkline:,variant:\"panel\"|\"hero\"|\"tufte\"), badge, bar-chart(items:,title:,unit:,max-val:,reference:,source:,n:,denominator:,variant:,min-sliver:), dot-interval, sparkline, slopegraph, small-multiples, timeline, callout, comparison, table-clean(headers:,rows:,align:,variant:\"minimal\"|\"boxed\"|\"tufte\",highlight-col:,num-cols:), figure-ref. Details: inspect(topic:\"primitives\").",
             "visual_craft": [
-                "Use @sculta/doc primitives (#doc-header,#cover-slide,#slide,#card,#metric,#table-clean), not custom chrome.",
-                "Fill 75-85% height; cover: 3 highlights/aside; anchor light slides w/ hero #callout/#timeline.",
-                "2p letter: ~450-550w (header+callout+2-3 tables/figs). Code defaults AA mono (raw(theme:none)).",
-                "Leading>=0.65em, stack>=6pt, SVG>=240pt/320pt. \\$ in markup; \"$\" in strings. Dark: *_dark.svg."
+                "#cols and #grid auto-match sibling #card/#metric/#callout/#bar-chart heights; keep #cover-slide highlight labels concise (<=5 words).",
+                "Fill 75-85% of 16:9 height w/ 2 balanced rows or a bottom #callout/#timeline anchor; avoid bare lower thirds.",
+                "#table-clean(columns:auto) sizes columns proportionally; use highlight-col, num-cols, and #badge(\"PASS\",tone:\"success\") for status cells.",
+                "Use #bar-chart(variant:\"tufte\"), #dot-interval, #slopegraph, #small-multiples, #sparkline for data; never raw unlabeled boxes. Dark: *_dark.svg."
             ],
             "budgets_usable_pt": {
                 "deck-16x9": "888x365pt (m36, b13.5, f11, footer 30.5)",
@@ -1216,19 +1216,19 @@ pub fn topic_reference(topic: &str) -> Value {
                 "cover-slide(title:, subtitle:, kicker:, meta:, tag:, highlights: (), aside: none, page-num: true, id:)",
                 "slide(title:, kicker:, subtitle:, footer: auto, page-num: true, id:)[body]",
                 "section-page(title:, subtitle:, kicker:, id:)",
-                "cols(gutter: 18pt, widths: auto, id:)[...]",
-                "grid(columns: 2, gutter: 14pt, row-gutter: 14pt, id:)[...]",
+                "cols(gutter: 18pt, widths: auto, equal-height: auto, id:)[...]",
+                "grid(columns: 2, gutter: 14pt, row-gutter: 14pt, equal-height: auto, id:)[...]",
                 "stack(gap: 12pt, dir: ttb, id:)[...]",
                 "card(title:, density: \"normal\"|\"compact\", height: auto, accent: none, variant: \"panel\"|\"flat\"|\"hero\", id:)[body]",
                 "metric(value, label:, delta: none, context-note: none, denominator: none, source: none, sparkline: none, tone: \"accent\", variant: \"panel\"|\"hero\"|\"tufte\", id:)",
                 "badge(label, tone: \"accent\"|\"success\"|\"warn\"|\"danger\"|\"neutral\"|\"hero\", id:)",
-                "bar-chart(items: ((label:, value:, display:, pct:, tone:),), title:, unit:, max-val: auto, reference: none, source: none, n: none, denominator: none, variant: \"panel\"|\"tufte\", min-sliver: false, id:)",
+                "bar-chart(items: ((label:, value:, display:, pct:, tone:),), title:, unit:, max-val: auto, reference: none, source: none, n: none, denominator: none, variant: \"panel\"|\"tufte\", min-sliver: false, height: auto, id:)",
                 "dot-interval(items: ((label:, value:, lo:, hi:, display:, tone:),), title:, unit:, min-val: auto, max-val: auto, zero-base: false, reference: none, source: none, n: none, variant: \"tufte\"|\"panel\", id:)",
                 "sparkline(values, width: 64pt, height: 14pt, tone: \"accent\", show-endpoints: true, show-band: none, label-last: none, id:)",
                 "slopegraph(items: ((label:, left:, right:, left-display:, right-display:, tone:),), left-label:, right-label:, title:, unit:, source: none, n: none, variant: \"tufte\"|\"panel\", id:)",
                 "small-multiples(panels: ((title:, items:),), columns: 2, title:, unit:, shared-max: auto, gutter: 14pt, source: none, n: none, variant: \"tufte\"|\"panel\", id:)",
                 "timeline(items: ((date:, title:, detail:, tone:),), id:)",
-                "callout(tone: \"info\"|\"warn\"|\"danger\"|\"success\", title:, variant: \"panel\"|\"hero\", id:)[body]",
+                "callout(tone: \"info\"|\"warn\"|\"danger\"|\"success\", title:, variant: \"panel\"|\"hero\", height: auto, id:)[body]",
                 "comparison(left-title:, right-title:, id:)[left][right]",
                 "table-clean(columns: auto, headers: (), rows: (), align: auto, variant: \"minimal\"|\"boxed\"|\"tufte\", highlight-col: none, num-cols: (), id:)",
                 "figure-ref(path, caption:, fit: \"contain\", width: 100%, height: auto, frame: false, id:)"
