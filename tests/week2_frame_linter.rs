@@ -3494,7 +3494,7 @@ fn stage154_raw_contrast_floor_and_visual_polish() {
         );
     }
 
-    // 5. #figure-ref caption size stays at floor on decks (11pt) and tracks body_font on briefs/posters.
+    // 5. #figure-ref caption size starts at 12pt on decks and tracks body_font on briefs/posters.
     let svg_path = dir.join("cap_probe.svg");
     std::fs::write(
         &svg_path,
@@ -3505,7 +3505,7 @@ fn stage154_raw_contrast_floor_and_visual_polish() {
     )
     .unwrap();
     for (fmt, body_arg, exp_cap_pt) in [
-        ("deck-16x9", "", 11.0_f64),
+        ("deck-16x9", "", 12.0_f64),
         ("letter", "", 9.0_f64),
         ("letter", ", body_font: 9pt", 8.5_f64),
         ("poster-a1", "", 17.5_f64),

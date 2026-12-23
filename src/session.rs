@@ -1186,31 +1186,33 @@ pub fn topic_reference(topic: &str) -> Value {
     match topic {
         "recipes" => json!({
             "topic": "recipes",
-            "workflow": "Write full doc -> eval(out:[\"output.pdf\",\"proof_grid.png\"],pages:\"grid\"). CLI eval is strict (--strict is a no-op). View proof_grid.png once; if ok=true, pages match, and clean, stop. Use targeted edits, not rewrites.",
-            "quick_api": "Themes: slate-light,slate-dark,editorial-light,midnight-dark. doc-setup(format:,theme:,min_font:,body_font:,version:,status:,date:,footer:), doc-header, cover-slide, slide, section-page, cols, grid, stack, card(variant:\"panel\"|\"flat\"|\"hero\"), metric(val,label:,delta:,context-note:,denominator:,source:,sparkline:,variant:\"panel\"|\"hero\"|\"tufte\"), badge, bar-chart(items:,title:,unit:,max-val:,reference:,source:,n:,denominator:,variant:,min-sliver:), dot-interval, sparkline, slopegraph, small-multiples, timeline, callout, comparison, table-clean(headers:,rows:,align:,variant:\"minimal\"|\"boxed\"|\"tufte\",highlight-col:,num-cols:), figure-ref. Details: inspect(topic:\"primitives\").",
+            "workflow": "eval(out:[\"output.pdf\",\"proof_grid.png\"],pages:\"grid\"). Check proof. Stop if clean and pages match.",
+            "quick_api": "Themes: slate-light,slate-dark,editorial-light,midnight-dark. doc-setup(format:,theme:,footer:), doc-header(variant:\"editorial\"|\"hero\",authors:), cover-slide, slide, section-page, cols, grid, stack, card(num:,variant:\"panel\"|\"flat\"|\"rule\"|\"hero\"), metric(val,label:,delta:,variant:\"panel\"|\"hero\"|\"tufte\"), badge, bar-chart(items:,title:,unit:,max-val:), dot-interval, sparkline, slopegraph, small-multiples, timeline(variant:\"auto\"|\"track\"|\"cards\"), callout, comparison, table-clean(headers:,rows:,highlight-col:,num-cols:), figure-ref. See inspect(topic:\"primitives\").",
             "visual_craft": [
-                "#cols and #grid try to match sibling panel heights when space permits. Keep #cover-slide highlight labels concise (<=5 words).",
-                "Fill 75-85% of 16:9 height w/ 2 balanced rows or a bottom #callout/#timeline anchor; avoid bare lower thirds.",
-                "#table-clean(columns:auto) sizes columns proportionally; use highlight-col, num-cols, and #badge(\"PASS\",tone:\"success\") for status cells.",
-                "Use #bar-chart(variant:\"tufte\"), #dot-interval, #slopegraph, #small-multiples, #sparkline for data; never raw unlabeled boxes. Dark: *_dark.svg."
+                "Vary layouts. Mix borderless #card(variant:\"rule\"|\"flat\",num:\"01\") with one focal #card(variant:\"hero\") or #metric(variant:\"hero\").",
+                "Fill 75–85% of slides. Use #v(1fr) to pin a bottom #callout or #timeline. Embed ./assets/ SVGs via #figure-ref (*_dark.svg on dark themes).",
+                "Keep #cover-slide titles <=8 words. Use 2–3 horizontal highlights (value,label,detail) or an aside. Open briefs and one-pagers with #doc-header(tag:) and a #card(variant:\"hero\") summary.",
+                "Open poster-a1 with #doc-header(variant:\"hero\",authors:) and 3–4 KPIs. Balance 3 numbered variant:\"rule\" columns to end flush above a dark #card(variant:\"hero\") conclusion band.",
+                "Use #table-clean(highlight-col:,num-cols:) with #badge, #bar-chart(variant:\"tufte\"), #dot-interval, #slopegraph, #small-multiples, #sparkline."
             ],
             "budgets_usable_pt": {
-                "deck-16x9": "888x365pt (m36, b13.5, f11, footer 30.5)",
-                "deck-4x3": "728x425pt (m36, b13.5, f11, footer 30.5)",
+                "deck-16x9": "888x365pt (m36, b14, f11, footer 30.5)",
+                "deck-4x3": "728x425pt (m36, b14, f11, footer 30.5)",
                 "letter": "516x670pt (m48, b10.5, f8.5, footer 26)",
                 "a4": "499x719pt (m48, b10.5, f8.5, footer 26)",
-                "poster-a1": "1571x2271pt (m56, b19, f14, single_sheet)"
+                "poster-a1": "1571x2271pt (m56, b21, f14, single_sheet)"
             },
             "skeletons": {
-                "deck-16x9": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format:\"deck-16x9\",theme:\"slate-light\",footer:\"Deck\")[\n  #cover-slide(kicker:\"Topic\",title:\"Main Title\",subtitle:\"Thesis\",meta:\"Team\",highlights:((value:\"207x\",label:\"Faster\"),(value:\"20/20\",label:\"Oracle\")))\n  #slide(kicker:\"Data\",title:\"Results\")[\n    #cols(gutter:18pt,widths:(38fr,62fr))[#metric(\"4.5 ms\",label:\"Eval p50\",delta:\"207x\",variant:\"hero\")][#table-clean(headers:(\"Metric\",\"Sculta\",\"Chrome\"),rows:((\"p50\",\"4.5 ms\",\"926 ms\"),),align:(left,right,right),highlight-col:1)]\n  ]\n]",
-                "letter": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format:\"letter\",theme:\"editorial-light\",footer:\"Brief\")[\n  #doc-header(kicker:\"RFC-001\",title:\"Brief Title\",subtitle:\"Scope.\",meta:\"Draft\",tag:\"v1.0\")\n  #callout(tone:\"info\",title:\"Decision\")[Summary.]\n  == Options\n  #table-clean(headers:(\"Item\",\"Plan\",\"Base\"),rows:((\"Cost\",\"$10k\",\"$24k\"),),align:(left,right,right),highlight-col:1)\n]",
-                "poster-a1": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format:\"poster-a1\",theme:\"slate-light\")[\n  #card(variant:\"hero\",accent:\"accent\")[#text(size:44pt,weight:\"bold\")[Poster Title]]\n  #v(24pt)\n  #cols(gutter:28pt,widths:(32fr,34fr,34fr))[#card(title:\"Abstract\")[Summary]][#bar-chart(title:\"Latency\",items:((label:\"Sculta\",value:4.9,display:\"4.9 ms\",tone:\"success\"),(label:\"Chrome\",value:926,display:\"926 ms\",tone:\"danger\")))][#card(title:\"Results\")[Findings]]\n]"
+                "deck-16x9": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format:\"deck-16x9\",footer:\"Deck\")[\n  #cover-slide(kicker:\"Topic\",title:\"Main Title\",subtitle:\"Thesis\",meta:\"Team\",highlights:((value:\"207x\",label:\"Faster\"),(value:\"20/20\",label:\"Oracle\")))\n  #slide(kicker:\"Data\",title:\"Results\")[\n    #cols(widths:(38fr,62fr))[#metric(\"4.5 ms\",label:\"Eval p50\",delta:\"207x\",variant:\"hero\")][#table-clean(headers:(\"Metric\",\"Sculta\",\"Chrome\"),rows:((\"p50\",\"4.5 ms\",\"926 ms\"),),num-cols:(1,2),highlight-col:1)]\n  ]\n]",
+                "letter": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format:\"letter\",theme:\"editorial-light\",footer:\"Brief\")[\n  #doc-header(kicker:\"RFC-001\",title:\"Brief Title\",subtitle:\"Scope.\",meta:\"Draft\",tag:\"v1.0\")\n  #callout(tone:\"info\",title:\"Decision\")[Summary.]\n  == Options\n  #table-clean(headers:(\"Item\",\"Plan\",\"Base\"),rows:((\"Cost\",\"$10k\",\"$24k\"),),num-cols:(1,2),highlight-col:1)\n]",
+                "poster-a1": "#import \"@sculta/doc:0.1.0\": *\n#doc-setup(format:\"poster-a1\")[\n  #doc-header(variant:\"hero\",title:\"Field study\",authors:\"Team\")\n  #grid(columns:3,gutter:28pt)[#metric(\"42\",label:\"Sites\")][#metric(\"6\",label:\"Regions\")][#metric(\"92%\",label:\"Coverage\")]\n  #cols(gutter:28pt)[#card(num:\"01\",variant:\"rule\",title:\"Question\")[Scope]][#card(num:\"02\",variant:\"rule\",title:\"Method\")[Design]][#card(num:\"03\",variant:\"rule\",title:\"Results\")[Findings]]\n]"
             }
         }),
         "primitives" => json!({
             "topic": "primitives",
             "import": "#import \"@sculta/doc:0.1.0\": *",
             "notes": [
+                "cover-slide also accepts plain strings as highlights. With a running footer, meta appears below the subtitle.",
                 "comparison uses danger (red) on the left and success (green) on the right.",
                 "metric cards with hero and tufte variants are not guaranteed equal height.",
                 "sparkline accepts an array of numbers. An empty array draws a divider. A single value always draws a point.",
@@ -1219,14 +1221,14 @@ pub fn topic_reference(topic: &str) -> Value {
             ],
             "primitives": [
                 "doc-setup(format: \"deck-16x9\"|\"deck-4x3\"|\"letter\"|\"a4\"|\"poster-a1\", theme: \"slate-light\"|\"slate-dark\"|\"editorial-light\"|\"midnight-dark\", min_font: auto, body_font: auto, safe_margin: auto, font: auto, version: none, status: \"draft\"|\"final\", date: none, single_sheet: auto, footer: none)[body]",
-                "doc-header(title:, subtitle:, kicker:, meta:, tag:, id:)",
-                "cover-slide(title:, subtitle:, kicker:, meta:, tag:, highlights: (), aside: none, page-num: true, id:)",
+                "doc-header(title: \"\", subtitle: none, kicker: none, meta: none, tag: none, variant: \"editorial\"|\"hero\", authors: none, id: none)",
+                "cover-slide(title: \"\", subtitle: none, kicker: none, meta: none, tag: none, highlights: ((value:, label:, detail: none, tone: auto),), aside: none, page-num: true, id: none)",
                 "slide(title:, kicker:, subtitle:, footer: auto, page-num: true, id:)[body]",
                 "section-page(title:, subtitle:, kicker:, id:)",
                 "cols(gutter: 18pt, widths: auto, equal-height: auto, id:)[...]",
                 "grid(columns: 2, gutter: 14pt, row-gutter: 14pt, equal-height: auto, id:)[...]",
                 "stack(gap: 12pt, dir: ttb, id:)[...]",
-                "card(title:, density: \"normal\"|\"compact\", height: auto, accent: none, variant: \"panel\"|\"flat\"|\"hero\", id:)[body]",
+                "card(title: none, num: none, density: \"normal\"|\"compact\", height: auto, accent: none, variant: \"panel\"|\"flat\"|\"rule\"|\"hero\", breakable: auto, id: none)[body]",
                 "metric(value, label:, delta: none, context-note: none, denominator: none, source: none, sparkline: none, tone: \"accent\", variant: \"panel\"|\"hero\"|\"tufte\", id:)",
                 "badge(label, tone: \"accent\"|\"success\"|\"warn\"|\"danger\"|\"neutral\"|\"hero\", id:)",
                 "bar-chart(items: ((label:, value:, display:, pct:, tone:),), title:, unit:, max-val: auto, reference: none, source: none, n: none, denominator: none, variant: \"panel\"|\"tufte\", min-sliver: false, height: auto, id:)",
@@ -1234,7 +1236,7 @@ pub fn topic_reference(topic: &str) -> Value {
                 "sparkline(values, width: 64pt, height: 14pt, tone: \"accent\", show-endpoints: true, show-band: none, label-last: none, id:)",
                 "slopegraph(items: ((label:, left:, right:, left-display:, right-display:, tone:),), left-label:, right-label:, title:, unit:, source: none, n: none, variant: \"tufte\"|\"panel\", id:)",
                 "small-multiples(panels: ((title:, items:),), columns: 2, title:, unit:, shared-max: auto, independent-scale: false, gutter: 14pt, source: none, n: none, variant: \"tufte\"|\"panel\", id:)",
-                "timeline(items: ((date:, title:, detail:, tone:),), id:)",
+                "timeline(items: ((date:, title:, detail:, tone:, status: none),), variant: \"auto\"|\"track\"|\"cards\", id: none)",
                 "callout(tone: \"info\"|\"warn\"|\"danger\"|\"success\", title:, variant: \"panel\"|\"hero\", height: auto, id:)[body]",
                 "comparison(left-title:, right-title:, equal-height: auto, id:)[left][right]",
                 "table-clean(columns: auto, headers: (), rows: (), align: auto, variant: \"minimal\"|\"boxed\"|\"tufte\", highlight-col: none, num-cols: (), id:)",
@@ -1259,11 +1261,11 @@ pub fn topic_reference(topic: &str) -> Value {
             "topic": "layouts",
             "png_proof": "CLI --pages grid caps each tile's long edge at 900 px. With 2–4 Letter pages the two-column sheet tops out near 1438 px wide even with larger --size. Export a single page for more detail.",
             "formats": {
-                "deck-16x9": "960x540pt (margin 36pt, body 13.5pt, title 27pt, floor 11pt)",
-                "deck-4x3": "800x600pt (margin 36pt, body 13.5pt, title 25pt, floor 11pt)",
+                "deck-16x9": "960x540pt (margin 36pt, body 14pt, title 29pt, floor 11pt)",
+                "deck-4x3": "800x600pt (margin 36pt, body 14pt, title 27pt, floor 11pt)",
                 "letter": "612x792pt (margin 48pt, body 10.5pt, floor 8.5pt, running footer)",
                 "a4": "595.28x841.89pt (margin 48pt, body 10.5pt, floor 8.5pt, running footer)",
-                "poster-a1": "1683.78x2383.94pt (margin 56pt, body 19pt, floor 14pt, single_sheet: true)"
+                "poster-a1": "1683.78x2383.94pt (margin 56pt, body 21pt, title 52pt, floor 14pt, single_sheet: true)"
             }
         }),
         "lints" => json!({

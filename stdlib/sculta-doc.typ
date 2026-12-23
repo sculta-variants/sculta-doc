@@ -346,11 +346,11 @@
       accent_soft: rgb("#172a46"),
       accent_2: rgb("#2dd4bf"),
       success: rgb("#4ade80"),
-      success_soft: rgb("#123524"),
+      success_soft: rgb("#102a24"),
       warn: rgb("#fbbf24"),
-      warn_soft: rgb("#3a2809"),
+      warn_soft: rgb("#2b2112"),
       danger: rgb("#f87171"),
-      danger_soft: rgb("#3f171a"),
+      danger_soft: rgb("#2f171d"),
       hero_bg: rgb("#172a46"),
       hero_ink: rgb("#f8fafc"),
       hero_muted: rgb("#e2e8f0"),
@@ -441,10 +441,12 @@
 }
 
 #let _format_defaults(format) = {
-  if format == "deck-16x9" or format == "deck-4x3" {
-    (floor: 11pt, body: 13.5pt, margin: 36pt, title: if format == "deck-16x9" { 27pt } else { 25pt }, cover: if format == "deck-16x9" { 46pt } else { 36pt }, metric: 32pt)
+  if format == "deck-16x9" {
+    (floor: 11pt, body: 14pt, margin: 36pt, title: 29pt, cover: 48pt, metric: 36pt)
+  } else if format == "deck-4x3" {
+    (floor: 11pt, body: 14pt, margin: 36pt, title: 27pt, cover: 40pt, metric: 34pt)
   } else if format == "poster-a1" {
-    (floor: 14pt, body: 19pt, margin: 56pt, title: 46pt, cover: 52pt, metric: 42pt)
+    (floor: 14pt, body: 21pt, margin: 56pt, title: 52pt, cover: 64pt, metric: 52pt)
   } else {
     (floor: 8.5pt, body: 10.5pt, margin: 48pt, title: 20pt, cover: 26pt, metric: 24pt)
   }
@@ -796,7 +798,11 @@
       none
     },
     background: if is_deck {
-      align(top, block(width: 100%, height: 3.5pt, fill: t.accent))
+      align(top, std.grid(
+        columns: (72fr, 28fr),
+        block(width: 100%, height: 3.5pt, fill: t.accent),
+        block(width: 100%, height: 3.5pt, fill: t.accent_2),
+      ))
     } else {
       none
     },
@@ -944,12 +950,14 @@
     } else {
       _tone_pair(cfg, tone)
     }
-    let font_sz = calc.max(cfg.min_font, if cfg.format == "poster-a1" { 14pt } else if cfg.format == "deck-16x9" or cfg.format == "deck-4x3" { 11pt } else { 8.5pt })
+    let poster = cfg.format == "poster-a1"
+    let deck = cfg.format in ("deck-16x9", "deck-4x3")
+    let font_sz = calc.max(cfg.min_font, if poster { 15pt } else if deck { 11.5pt } else { 8.5pt })
     box(
       fill: pair.bg,
       stroke: if tone == "hero" { none } else { 0.5pt + pair.fg },
       radius: 99pt,
-      inset: (x: 8.5pt, y: 4.5pt),
+      inset: if poster { (x: 11pt, y: 5.5pt) } else { (x: if deck { 9pt } else { 8.5pt }, y: 4.5pt) },
       baseline: 12%,
     )[
       #_tag(id, "badge")
@@ -958,23 +966,54 @@
   }
 }
 
-#let doc-header(title: "", subtitle: none, kicker: none, meta: none, tag: none, id: none) = {
+// Validate public arguments before passing them to Typst layout and numeric functions.
+#let _check_text(arg, v) = {
+  assert(v == none or type(v) in (str, symbol, content), message: arg + " must be none, a string, a symbol, or content")
+}
+
+#let _tufte_num(val) = {
+  if type(val) == str {
+    let normalized = val.replace(
+      regex("(^|[\\s($])-(\\d)"),
+      m => m.captures.at(0) + "\u{2212}" + m.captures.at(1),
+    )
+    text(features: ("tnum",), normalized)
+  } else if type(val) == content {
+    text(features: ("tnum",))[#val]
+  } else {
+    text(features: ("tnum",), val)
+  }
+}
+
+#let doc-header(title: "", subtitle: none, kicker: none, meta: none, tag: none, variant: "editorial", authors: none, id: none) = {
+  assert(variant in ("editorial", "hero"), message: "doc-header variant must be editorial or hero")
+  _check_text("doc-header authors", authors)
   context {
     let cfg = _sculta_state.get()
-    let in_hero = _sculta_hero_stack.get().last()
+    let poster = cfg.format == "poster-a1"
+    let banner = variant == "hero"
+    let in_hero = banner or _sculta_hero_stack.get().last()
     let defaults = _format_defaults(cfg.format)
     let floor_sz = calc.max(cfg.min_font, defaults.floor)
-    let h_sz = defaults.title + 5pt
+    let h_sz = if poster { defaults.cover } else { defaults.title + 5pt }
     let bar_col = if in_hero { cfg.hero_accent } else { cfg.ink }
     let kicker_col = if in_hero { cfg.hero_accent } else { cfg.accent }
     let title_col = if in_hero { cfg.hero_ink } else { cfg.ink }
     let muted_col = if in_hero { cfg.hero_muted } else { cfg.muted }
     let rule_col = if in_hero { cfg.hero_border } else { cfg.divider }
     let badge_tone = if in_hero { "hero" } else { "accent" }
-    block(width: 100%, above: 1.2em, below: 10pt)[
+    block(
+      width: 100%,
+      above: 1.2em,
+      below: if poster { 26pt } else { 10pt },
+      fill: if banner { cfg.hero_bg },
+      stroke: if banner { (top: 4pt + cfg.hero_accent) },
+      radius: if banner { 6pt } else { 0pt },
+      inset: if not banner { 0pt } else if poster { 28pt } else { 18pt },
+    )[
       #_tag(id, "doc-header")
       #set text(fill: title_col)
-      #block(width: 100%, height: 2pt, fill: bar_col)
+      #if not banner { block(width: 100%, height: 2pt, fill: bar_col) }
       #if kicker != none or meta != none or tag != none {
         v(6pt)
         std.grid(
@@ -1005,10 +1044,15 @@
       #if subtitle != none {
         block(width: 100%, above: 0pt, below: calc.max(8pt, defaults.body * 0.65))[
           #set par(leading: 0.62em)
-          #text(size: calc.max(defaults.body + 1.5pt, floor_sz), fill: muted_col, subtitle)
+          #text(size: calc.max(if poster { 26pt } else { defaults.body + 1.5pt }, floor_sz), fill: muted_col, subtitle)
         ]
       }
-      #line(length: 100%, stroke: 0.75pt + rule_col)
+      #if authors != none {
+        block(above: if poster { 16pt } else { 8pt }, below: if poster { 18pt } else { 8pt })[
+          #text(size: calc.max(if poster { 22pt } else { defaults.body }, floor_sz), fill: muted_col, authors)
+        ]
+      }
+      #if not banner { line(length: 100%, stroke: 0.75pt + rule_col) }
     ]
   }
 }
@@ -1020,13 +1064,8 @@
     let defaults = _format_defaults(cfg.format)
     let floor_sz = calc.max(cfg.min_font, defaults.floor)
     let is_landscape = cfg.format == "deck-16x9" or cfg.format == "deck-4x3"
-    let left_meta = if meta != none {
-      meta
-    } else if cfg.footer != "" {
-      cfg.footer
-    } else {
-      ""
-    }
+    let left_meta = if cfg.footer != "" or meta == none { cfg.footer } else { meta }
+    let byline = if cfg.footer != "" { meta }
     let version_date = if cfg.version != "" {
       if cfg.date != "" { "v" + cfg.version + "  ·  " + cfg.date } else { "v" + cfg.version }
     } else if cfg.date != "" {
@@ -1041,37 +1080,52 @@
     } else {
       (highlights,)
     }
-    let accent_cycle = (cfg.accent, cfg.accent_2, cfg.ink)
-    let compact_highlights = is_landscape and highlight_items.len() <= 2
-    let hl_val_sz = if compact_highlights { 34pt } else if is_landscape { 31pt } else { 22pt }
-    let hl_inset = if compact_highlights { (x: 18pt, y: 17pt) } else if is_landscape { (x: 18pt, y: 15pt) } else { (x: 14pt, y: 10pt) }
-    let hl_label_sz = calc.max(defaults.body, floor_sz)
-    let hl_inner_gap = if compact_highlights { 12pt } else if is_landscape { 10pt } else { 8pt }
-    let hl_gap = if compact_highlights { 16pt } else if is_landscape { 14pt } else { 10pt }
-    let cover_subtitle_sz = calc.max(defaults.body + 3pt, floor_sz)
-    let render_highlight_card = (i, item) => {
+    let is_dark = cfg.theme in ("slate-dark", "midnight-dark")
+    let accent_cycle = (cfg.accent, cfg.accent_2, if is_dark { cfg.hero_accent } else { cfg.muted })
+    let count = highlight_items.len()
+    let split = is_landscape and aside != none
+    let strip = is_landscape and aside == none and count >= 1 and count <= 4
+    let headline_sz = if split and cfg.format == "deck-16x9" { 44pt } else { defaults.cover }
+    let label_sz = calc.max(defaults.body, floor_sz)
+    let detail_sz = if strip { calc.max(defaults.body - 1.5pt, 12.5pt, floor_sz) } else { floor_sz }
+    let byline_sz = if is_landscape { calc.max(defaults.body - 2pt, 12.5pt, floor_sz) } else { floor_sz }
+    let strip_inset = 18pt
+    let strip_value_sz = 34pt
+    let numeral = (val, size) => text(size: size, weight: "bold", _tufte_num(_as_content(val)))
+    let render_highlight_card = (i, item, value_sz: 22pt, height: auto) => {
       let item_tone = if type(item) == dictionary { item.at("tone", default: auto) } else { auto }
       let item_accent = if item_tone == auto { accent_cycle.at(calc.rem(i, 3)) } else { _tone_pair(cfg, item_tone).fg }
       _accent_panel(
         none,
         "card",
         fill: cfg.surface,
-        border: 0.75pt + cfg.border,
+        border: 0.5pt + cfg.border,
         accent: item_accent,
-        edge: "left",
-        strip: 4pt,
-        inset: hl_inset,
+        edge: if strip { "top" } else { "left" },
+        strip: 3.5pt,
+        height: height,
+        inset: if strip { (x: strip_inset, y: 15pt) } else { (x: 14pt, y: 10pt) },
         breakable: false,
       )[
         #if type(item) == dictionary {
+          let val = item.at("value", default: "")
+          let label = item.at("label", default: "")
+          let detail = item.at("detail", default: none)
           std.stack(
             dir: ttb,
-            spacing: hl_inner_gap,
-            text(size: hl_val_sz, weight: "bold", fill: item_accent, _as_content(item.at("value", default: ""))),
-            text(size: hl_label_sz, fill: cfg.muted, _as_content(item.at("label", default: ""))),
+            spacing: if strip { 8pt } else { 7pt },
+            ..if val != "" {
+              (text(fill: item_accent, numeral(val, calc.max(value_sz, floor_sz))),)
+            } else { () },
+            ..if label != "" {
+              (text(size: label_sz, weight: "medium", fill: cfg.ink, _as_content(label)),)
+            } else { () },
+            ..if detail != none and detail != "" {
+              (text(size: detail_sz, fill: cfg.muted, _as_content(detail)),)
+            } else { () },
           )
         } else {
-          text(size: calc.max(defaults.body, floor_sz), weight: "bold", fill: cfg.ink, _as_content(item))
+          text(size: label_sz, weight: "bold", fill: cfg.ink, _as_content(item))
         }
       ]
     }
@@ -1091,112 +1145,106 @@
       }
       badge(chip_content, tone: "neutral")
     }
-    _slide-scope("section-page", id, footer_meta: (left: left_meta, right_prefix: version_date, show_page_num: page-num), {
-      v(0.55fr)
-      if is_landscape and (aside != none or highlight_items.len() > 0) {
-        std.grid(
-          columns: if aside != none { (58fr, 42fr) } else { (64fr, 36fr) },
-          column-gutter: 32pt,
-          align: horizon,
-          [
-            #block(width: 48pt, height: 3.5pt, radius: 2pt, fill: cfg.accent)
-            #v(calc.max(12pt, defaults.cover * 0.35))
-            #if tag != none or kicker != none {
-              std.stack(
-                dir: ltr,
-                spacing: 10pt,
-                ..if tag != none { (badge(tag, tone: "accent"),) } else { () },
-                ..if kicker != none { (align(horizon, text(size: floor_sz, weight: "bold", fill: cfg.accent, tracking: 0.08em, upper(kicker))),) } else { () },
-              )
-              v(calc.max(12pt, defaults.cover * 0.42))
-            }
-            #block(width: 100%, above: 0pt, below: calc.max(18pt, defaults.cover * 0.48))[
-              #set par(leading: 0.62em)
-              #text(size: defaults.cover, weight: "bold", fill: cfg.ink, title)
-            ]
-            #if subtitle != none {
-              block(width: 100%, above: 0pt, below: 0pt)[
-                #set par(leading: 0.75em)
-                #text(size: cover_subtitle_sz, fill: cfg.muted, subtitle)
-              ]
-            }
-            #if aside != none and highlight_items.len() > 0 {
-              block(width: 100%, above: 16pt)[
-                #set par(leading: 0.9em)
-                #for (i, item) in highlight_items.enumerate() {
-                  if i > 0 { [#h(4pt) ] }
-                  box(inset: (bottom: 4pt), render_chip(item))
-                }
-              ]
-            }
-          ],
-          if aside != none {
-            if _is_single_cell_item(aside) {
-              aside
-            } else {
-              block(
-                width: 100%,
-                inset: (left: 18pt, y: 10pt),
-                stroke: (left: 2.5pt + cfg.divider),
-                aside,
-              )
-            }
-          } else {
-            std.stack(
-              dir: ttb,
-              spacing: hl_gap,
-              ..highlight_items.enumerate().map(((i, item)) => render_highlight_card(i, item)),
-            )
-          },
+    let headline = [
+      #if strip or split {
+        block(width: 48pt, height: 3.5pt, radius: 2pt, fill: cfg.accent)
+        v(10pt)
+      }
+      #if tag != none or kicker != none {
+        std.stack(
+          dir: ltr,
+          spacing: 10pt,
+          ..if tag != none { (badge(tag),) } else { () },
+          ..if kicker != none { (align(horizon, text(size: floor_sz, weight: "bold", fill: cfg.accent, tracking: 0.08em, upper(kicker))),) } else { () },
         )
-      } else {
-        block(
-          width: 100%,
-          inset: (left: 22pt, y: 8pt),
-          stroke: (left: 4pt + cfg.accent),
-        )[
-          #if tag != none or kicker != none {
-            std.stack(
-              dir: ltr,
-              spacing: 10pt,
-              ..if tag != none { (badge(tag, tone: "accent"),) } else { () },
-              ..if kicker != none { (align(horizon, text(size: floor_sz, weight: "bold", fill: cfg.accent, tracking: 0.08em, upper(kicker))),) } else { () },
-            )
-            v(calc.max(12pt, defaults.cover * 0.42))
-          }
-          #block(width: 100%, above: 0pt, below: calc.max(18pt, defaults.cover * 0.48))[
-            #set par(leading: 0.62em)
-            #text(size: defaults.cover, weight: "bold", fill: cfg.ink, title)
-          ]
-          #if subtitle != none {
-            block(width: 92%, above: 0pt, below: 0pt)[
-              #set par(leading: 0.75em)
-              #text(size: cover_subtitle_sz, fill: cfg.muted, subtitle)
-            ]
+        v(if strip or split { 12pt } else { calc.max(12pt, headline_sz * 0.42) })
+      }
+      #block(width: 100%, above: 0pt, below: if strip or split { 14pt } else { calc.max(18pt, headline_sz * 0.48) })[
+        #set par(leading: 0.62em)
+        #text(size: headline_sz, weight: "bold", fill: cfg.ink, title)
+      ]
+      #if subtitle != none {
+        block(width: 100%, above: 0pt, below: 0pt)[
+          #set par(leading: 0.75em)
+          #text(size: calc.max(defaults.body + if is_landscape { 3.5pt } else { 3pt }, floor_sz), fill: cfg.muted, subtitle)
+        ]
+      }
+      #if byline != none {
+        block(above: 9pt, below: 0pt, text(size: byline_sz, fill: cfg.muted, byline))
+      }
+      #if split and count > 0 {
+        block(width: 100%, above: 16pt)[
+          #set par(leading: 0.9em)
+          #for (i, item) in highlight_items.enumerate() {
+            if i > 0 { [#h(4pt) ] }
+            box(inset: (bottom: 4pt), render_chip(item))
           }
         ]
+      }
+    ]
+    _slide-scope("section-page", id, footer_meta: (left: left_meta, right_prefix: version_date, show_page_num: page-num), {
+      if strip {
+        v(0.20fr)
+        headline
+        v(14pt)
+        v(0.62fr)
+        layout(avail => {
+          let gutter = 16pt
+          let column_width = n => (avail.width - gutter * (n - 1)) / n
+          let widest = calc.max(..highlight_items.map(item => {
+            let val = if type(item) == dictionary { item.at("value", default: "") } else { "" }
+            if val == "" { 0pt } else { measure(numeral(val, strip_value_sz)).width }
+          }))
+          let reflow = count == 4 and widest * 0.8 > column_width(count) - 2 * strip_inset
+          let n = if reflow { 2 } else { count }
+          let col_w = column_width(n)
+          let text_w = col_w - 2 * strip_inset
+          let scale = if widest > 0pt { calc.clamp(text_w / widest, 0.8, 1.0) } else { 1.0 }
+          let card_at = (i, item, height: auto) => render_highlight_card(i, item, value_sz: strip_value_sz * scale, height: height)
+          let cards = ()
+          for row in highlight_items.enumerate().chunks(n) {
+            let row_h = calc.max(..row.map(((i, item)) => measure(width: col_w, card_at(i, item)).height))
+            cards += row.map(((i, item)) => card_at(i, item, height: row_h))
+          }
+          std.grid(
+            columns: (1fr,) * n,
+            column-gutter: gutter,
+            row-gutter: 12pt,
+            ..cards,
+          )
+        })
+        v(0.18fr)
+      } else if split {
+        v(0.35fr)
+        std.grid(
+          columns: (56fr, 44fr),
+          column-gutter: 32pt,
+          align: horizon,
+          headline,
+          if _is_single_cell_item(aside) {
+            aside
+          } else {
+            block(width: 100%, inset: (left: 18pt, y: 10pt), stroke: (left: 2.5pt + cfg.divider), aside)
+          },
+        )
+        v(0.55fr)
+      } else {
+        v(0.38fr)
+        block(width: 100%, inset: (left: 22pt, y: 8pt), stroke: (left: 4pt + cfg.accent), headline)
         if aside != none {
           v(16pt)
           aside
         }
-        if highlight_items.len() > 0 {
+        if count > 0 {
           v(20pt)
-          if highlight_items.len() <= 3 and is_landscape {
-            std.grid(
-              columns: highlight_items.map(_ => 1fr),
-              column-gutter: 12pt,
-              ..highlight_items.enumerate().map(((i, item)) => render_highlight_card(i, item)),
-            )
-          } else {
-            std.stack(
-              dir: ttb,
-              spacing: 10pt,
-              ..highlight_items.enumerate().map(((i, item)) => render_highlight_card(i, item)),
-            )
-          }
+          std.grid(
+            columns: if count > 4 { (1fr, 1fr) } else { (1fr,) },
+            gutter: 10pt,
+            ..highlight_items.enumerate().map(((i, item)) => render_highlight_card(i, item)),
+          )
         }
+        v(0.62fr)
       }
-      v(1fr)
     })
   }
 }
@@ -1231,17 +1279,17 @@
             #text(size: calc.max(cfg.body_font, floor_sz), fill: cfg.muted, subtitle)
           ]
         }
-        block(width: 100%, height: 1.5pt, fill: cfg.divider, align(left, block(width: 64pt, height: 1.5pt, fill: cfg.accent)))
+        block(width: 100%, height: 1.5pt, fill: cfg.divider, align(left, block(width: 80pt, height: 2pt, fill: cfg.accent)))
         if cfg.format == "deck-16x9" or cfg.format == "deck-4x3" {
-          v(22pt)
-          v(0.015fr)
+          v(14pt)
+          v(0.032fr)
         } else {
           v(12pt)
         }
       }
       body
       if title != none and (cfg.format == "deck-16x9" or cfg.format == "deck-4x3") {
-        v(0.065fr)
+        v(0.038fr)
       }
     })
   }
@@ -1330,11 +1378,6 @@
   }
 }
 
-// Validate public arguments before passing them to Typst layout and numeric functions.
-#let _check_text(arg, v) = {
-  assert(v == none or type(v) in (str, symbol, content), message: arg + " must be none, a string, a symbol, or content")
-}
-
 #let _is_track(v) = v == auto or type(v) in (length, ratio, relative, fraction)
 
 #let _check_height(arg, v) = {
@@ -1395,7 +1438,8 @@
   std.stack(dir: dir, spacing: gap, ..children.pos().map(it => _with_grid_row(none, it)))
 }
 
-#let card(title: none, density: "normal", height: auto, accent: none, variant: "panel", breakable: auto, id: none, body) = [#metadata("sculta-panel")<sculta-panel>#context {
+#let card(title: none, num: none, density: "normal", height: auto, accent: none, variant: "panel", breakable: auto, id: none, body) = [#metadata("sculta-panel")<sculta-panel>#context {
+    _check_text("card num", num)
     let cfg = _sculta_state.get()
     let defaults = _format_defaults(cfg.format)
     let is_brief = cfg.format == "letter" or cfg.format == "a4"
@@ -1407,6 +1451,8 @@
       if density == "compact" { 9pt } else { 13pt }
     }
     let is_hero = variant == "hero"
+    let is_rule = variant == "rule"
+    let hero_text = is_hero or (is_rule and _sculta_hero_stack.get().last())
     let is_flat = variant == "flat"
     let fill_col = if is_hero {
       cfg.hero_bg
@@ -1420,44 +1466,73 @@
     } else if is_flat {
       none
     } else {
-      0.75pt + cfg.border
+      0.5pt + cfg.border
     }
     let ac = if accent == none {
       none
-    } else if is_hero {
+    } else if hero_text {
       cfg.hero_accent
     } else {
       _tone_pair(cfg, accent).fg
     }
-    let title_col = if is_hero { cfg.hero_ink } else { cfg.ink }
+    let title_step = if is_brief { 1.5pt } else if cfg.format == "poster-a1" { 6pt } else { 2pt }
+    let title_sz = calc.max(defaults.body + title_step, cfg.min_font * 1.15)
+    let num_col = if hero_text { cfg.hero_accent } else if ac != none { ac } else { cfg.accent }
+    let title_col = if hero_text { cfg.hero_ink } else { cfg.ink }
     let row_info = _sculta_grid_row.get().last()
     let inner_content = [
-      #if title != none {
-        text(size: calc.max(defaults.body + 1.5pt, cfg.min_font * 1.15), weight: "bold", fill: title_col, title)
+      #if num != none or title != none {
+        if num != none {
+          text(size: title_sz, weight: "bold", fill: num_col, _tufte_num(num))
+        }
+        if title != none {
+          if num != none { h(8pt) }
+          text(size: title_sz, weight: "bold", fill: title_col, title)
+        }
         v(5pt)
       }
       #_with_grid_row(none, {
-        if is_hero {
+        if hero_text {
           _hero_scope(cfg, body)
         } else {
           _normal_scope(cfg, body)
         }
       })
     ]
-    let render_panel = (h, tagged) => _accent_panel(
-      id,
-      "card",
-      fill: fill_col,
-      border: outer_border,
-      accent: ac,
-      edge: if is_flat { "left" } else { "top" },
-      strip: if is_flat { 3pt } else { 2.5pt },
-      height: h,
-      inset: pad,
-      breakable: if h != auto { false } else if breakable == auto { true } else { breakable },
-      tagged: tagged,
-      inner_content,
-    )
+    let can_break = h => h == auto and (breakable == auto or breakable)
+    let render_panel = (h, tagged) => if is_rule {
+      block(
+        width: 100%,
+        height: h,
+        breakable: can_break(h),
+        stroke: (top: if ac != none { 1.5pt + ac } else { 1pt + if hero_text { cfg.hero_border } else { cfg.border } }),
+        inset: (top: pad, bottom: 4pt, x: 0pt),
+      )[
+        #if tagged { _container_tag(id, "card") }
+        #inner_content
+      ]
+    } else {
+      let panel = inset => _accent_panel(
+        id,
+        "card",
+        fill: fill_col,
+        border: outer_border,
+        accent: ac,
+        edge: if is_flat { "left" } else { "top" },
+        strip: if is_flat { 3pt } else { 2.5pt },
+        height: h,
+        inset: inset,
+        breakable: can_break(h),
+        tagged: tagged,
+        inner_content,
+      )
+      // Leave room for type in narrow nested poster columns.
+      if cfg.format == "poster-a1" {
+        layout(avail => panel((x: calc.min(pad, avail.width * 0.08), y: pad)))
+      } else {
+        panel(pad)
+      }
+    }
     _resolve_grid_panel(cfg, height, row_info, render_panel)
   }]
 
@@ -1514,30 +1589,26 @@
   }
 }
 
-#let _tufte_num(val) = {
-  if type(val) == str {
-    let normalized = val.replace(
-      regex("(^|[\\s($])-(\\d)"),
-      m => m.captures.at(0) + "\u{2212}" + m.captures.at(1),
-    )
-    text(features: ("tnum",), normalized)
-  } else if type(val) == content {
-    text(features: ("tnum",))[#val]
-  } else {
-    text(features: ("tnum",), val)
-  }
-}
-
 #let _tufte_fmt_num(v) = {
   let f = float(v)
   let r = calc.round(f, digits: 2)
   if calc.abs(f) >= 1e-9 and r == 0 {
     str(calc.round(f, digits: 2 - calc.floor(calc.log(calc.abs(f)))))
-  } else if r == calc.floor(r) {
+  } else if calc.abs(r) < 9e18 and r == calc.floor(r) {
     str(int(r))
   } else {
     str(r)
   }
+}
+
+#let _tufte_bar_label(v) = {
+  if type(v) == int { return str(v) }
+  let f = float(v)
+  if calc.abs(f) < 1e-9 { return "0" }
+  let digits = calc.clamp(14 - calc.floor(calc.log(calc.abs(f))), 0, 10)
+  let r = calc.round(f, digits: digits)
+  let s = if calc.abs(r) < 9e18 and r == calc.floor(r) { str(int(r)) } else { str(r) }
+  if s.split(".").at(1, default: "").len() <= 6 { s } else { _tufte_fmt_num(v) }
 }
 
 #let _tufte_unit_suffix(unit) = {
@@ -1587,8 +1658,8 @@
     block(
       width: 100%,
       height: height,
-      inset: (top: 8pt, bottom: 6pt, x: 0pt),
-      stroke: (top: 1.5pt + cfg.ink),
+      inset: if cfg.format in ("deck-16x9", "deck-4x3") { (top: 6pt, bottom: 4pt) } else { (top: 8pt, bottom: 6pt) },
+      stroke: (top: 1pt + cfg.border),
     )[
       #if tagged { _container_tag(id, role) }
       #body
@@ -1624,6 +1695,17 @@
     calc.max(0.0, calc.min(1.0, float(it.pct)))
   } else {
     calc.max(0.0, calc.min(1.0, val / denom))
+  }
+}
+
+#let _chart_text_sizes(cfg, defaults, is_deck) = {
+  let floor_sz = calc.max(cfg.min_font, defaults.floor)
+  if is_deck {
+    (calc.max(11.5pt, floor_sz), calc.max(defaults.body - 0.5pt, 13.5pt, floor_sz))
+  } else if cfg.format == "poster-a1" {
+    (floor_sz, calc.max(defaults.body - 2pt, floor_sz))
+  } else {
+    (floor_sz, floor_sz)
   }
 }
 
@@ -1675,26 +1757,40 @@
     let is_hero = variant == "hero"
     let is_tufte = variant == "tufte"
     let pair = _tone_pair(cfg, tone)
-    let top_col = if is_hero { cfg.hero_accent } else if is_tufte { cfg.ink } else { pair.fg }
+    let top_col = if is_hero { cfg.hero_accent } else if is_tufte and tone == "accent" { cfg.border } else { pair.fg }
     let border_col = if is_hero { cfg.hero_border } else { cfg.border }
     let fill_col = if is_hero { cfg.hero_bg } else { cfg.surface }
     let val_col = if is_hero { cfg.hero_ink } else { pair.fg }
     let lbl_col = if is_hero { cfg.hero_muted } else { cfg.muted }
     let delta_tone = if is_hero { "hero" } else { tone }
     let floor_sz = calc.max(defaults.floor, cfg.min_font)
-    let label_sz = calc.max(defaults.body - 0.5pt, floor_sz)
+    let is_deck = cfg.format in ("deck-16x9", "deck-4x3")
+    let label_sz = calc.max(if is_deck { defaults.body } else { defaults.body - 0.5pt }, floor_sz)
+    let note_sz = if is_deck { calc.max(12pt, floor_sz) } else { floor_sz }
     let prov = _tufte_provenance("metric", denominator: denominator, source: source)
-    let spacing = if cfg.format == "poster-a1" { 14pt } else if cfg.format == "deck-16x9" or cfg.format == "deck-4x3" { 8pt } else { 6pt }
-    let metric_inset = if cfg.format == "deck-16x9" or cfg.format == "deck-4x3" { (x: 14pt, y: 14pt) } else { 12pt }
+    let spacing = if cfg.format == "poster-a1" { 14pt } else if is_deck { 8pt } else { 6pt }
+    let metric_inset = if is_deck { (x: 14pt, y: 14pt) } else { 12pt }
+    // Keep short numeric values on one line in narrow deck and poster columns.
+    let numeral = size => text(size: size, weight: "bold", fill: val_col, _tufte_num(value))
+    let value_node = if type(value) == str and cfg.format in ("deck-16x9", "deck-4x3", "poster-a1") {
+      layout(avail => {
+        let natural = numeral(defaults.metric)
+        let width = measure(natural).width
+        if width > avail.width {
+          let scale = calc.max(0.8, avail.width / width)
+          numeral(calc.max(defaults.metric * scale, floor_sz))
+        } else { natural }
+      })
+    } else { numeral(defaults.metric) }
     let inner = std.stack(
       dir: ttb,
       spacing: spacing,
-      text(size: defaults.metric, weight: "bold", fill: val_col, _tufte_num(value)),
+      value_node,
       ..if label != "" { (text(size: label_sz, weight: if is_hero { "medium" } else { "regular" }, fill: lbl_col, label),) } else { () },
       ..if sparkline != none { (sparkline,) } else { () },
       ..if delta != none { (badge(_tufte_num(delta), tone: delta_tone),) } else { () },
-      ..if context-note != none { (text(size: floor_sz, fill: lbl_col, _tufte_num(context-note)),) } else { () },
-      ..if prov != none { (text(size: floor_sz, fill: lbl_col, _tufte_num(prov)),) } else { () },
+      ..if context-note != none { (text(size: note_sz, fill: lbl_col, _tufte_num(context-note)),) } else { () },
+      ..if prov != none { (text(size: note_sz, fill: lbl_col, _tufte_num(prov)),) } else { () },
     )
     let row_info = _sculta_grid_row.get().last()
     let render_panel = (h, tagged, extra_h) => if is_tufte {
@@ -1795,8 +1891,7 @@
     let defaults = _format_defaults(cfg.format)
     let is_deck = cfg.format == "deck-16x9" or cfg.format == "deck-4x3"
     let is_tufte = variant == "tufte"
-    let label_sz = calc.max(cfg.min_font, defaults.floor)
-    let row_text_sz = if is_deck { calc.max(defaults.body - 1pt, label_sz) } else { label_sz }
+    let (label_sz, row_text_sz) = _chart_text_sizes(cfg, defaults, is_deck)
     let ref_obj = _tufte_ref("bar-chart", reference)
     // Display-only rows have no magnitude and do not determine the scale.
     let data = items.filter(it => "value" in it or "pct" in it)
@@ -1877,7 +1972,7 @@
         } else if "value" not in it and "pct" in it {
           _tufte_fmt_num(float(it.pct) * 100.0) + "%"
         } else {
-          (if type(it.value) == ratio { str(float(it.value)) } else { str(it.value) }) + unit
+          _tufte_bar_label(it.value) + unit
         })
         let cells = ()
         if ref_obj != none and ref_frac != none {
@@ -2126,8 +2221,7 @@
     let defaults = _format_defaults(cfg.format)
     let is_deck = cfg.format == "deck-16x9" or cfg.format == "deck-4x3"
     let is_tufte = variant == "tufte"
-    let label_sz = calc.max(cfg.min_font, defaults.floor)
-    let row_text_sz = if is_deck { calc.max(defaults.body - 1pt, label_sz) } else { label_sz }
+    let (label_sz, row_text_sz) = _chart_text_sizes(cfg, defaults, is_deck)
     let ref_obj = _tufte_ref("dot-interval", reference)
     let unit_suffix = _tufte_unit_suffix(unit)
     let prov = _tufte_provenance("dot-interval", n: n, source: source)
@@ -2304,14 +2398,14 @@
     let defaults = _format_defaults(cfg.format)
     let is_deck = cfg.format == "deck-16x9" or cfg.format == "deck-4x3"
     let is_tufte = variant == "tufte"
-    let label_sz = calc.max(cfg.min_font, defaults.floor)
+    let (label_sz, row_text_sz) = _chart_text_sizes(cfg, defaults, is_deck)
     let unit_suffix = _tufte_unit_suffix(unit)
     let prov = _tufte_provenance("slopegraph", n: n, source: source)
     let panel_inset = if is_deck { 14pt } else { 12pt }
     _tufte_panel_wrap(cfg, is_tufte, panel_inset, id, "slopegraph")[
       #if title != none {
         text(size: calc.max(defaults.body + 1pt, label_sz), weight: "bold", fill: cfg.ink, title)
-        v(8pt)
+        v(if is_deck { 6pt } else { 8pt })
       }
       #if items.len() > 0 {
         let all_vals = ()
@@ -2345,14 +2439,14 @@
             } else {
               _tufte_fmt_num(it.at("right", default: 0)) + unit_suffix
             }
-            let l_node = text(size: label_sz, fill: cfg.ink)[#lbl #h(3pt) #text(weight: "bold", _tufte_num(l_disp))]
-            let r_node = text(size: label_sz, fill: cfg.ink)[#text(weight: "bold", _tufte_num(r_disp)) #h(3pt) #lbl]
+            let l_node = text(size: row_text_sz, fill: cfg.ink)[#lbl #h(3pt) #text(weight: "bold", _tufte_num(l_disp))]
+            let r_node = text(size: row_text_sz, fill: cfg.ink)[#text(weight: "bold", _tufte_num(r_disp)) #h(3pt) #lbl]
             left_nodes.push(l_node)
             right_nodes.push(r_node)
             left_hs.push(measure(width: side_w, l_node).height)
             right_hs.push(measure(width: side_w, r_node).height)
           }
-          let pad_v = label_sz * 0.75
+          let pad_v = row_text_sz * 0.75
           let base_plot_h = calc.max(
             96pt,
             calc.max(
@@ -2387,9 +2481,9 @@
             column-gutter: gutter,
             row-gutter: 6pt,
             align: (right + bottom, center + bottom, left + bottom),
-            text(size: label_sz, weight: "bold", fill: cfg.muted, left-label),
+            text(size: row_text_sz, weight: "bold", fill: cfg.muted, left-label),
             [],
-            text(size: label_sz, weight: "bold", fill: cfg.muted, right-label),
+            text(size: row_text_sz, weight: "bold", fill: cfg.muted, right-label),
             box(width: side_w, height: plot_h)[
               #for i in range(items.len()) {
                 let y_top = l_nudged.positions.at(str(i))
@@ -2465,10 +2559,10 @@
     let defaults = _format_defaults(cfg.format)
     let is_deck = cfg.format == "deck-16x9" or cfg.format == "deck-4x3"
     let is_tufte = variant == "tufte"
-    let label_sz = calc.max(cfg.min_font, defaults.floor)
+    let (label_sz, row_text_sz) = _chart_text_sizes(cfg, defaults, is_deck)
     let unit_suffix = _tufte_unit_suffix(unit)
     let prov = _tufte_provenance("small-multiples", n: n, source: source)
-    let bar_h = if cfg.format == "poster-a1" { 14pt } else if is_deck { 10pt } else { 7.5pt }
+    let bar_h = if cfg.format == "poster-a1" { 18pt } else if is_deck { 10pt } else { 7.5pt }
     let panel_inset = if is_deck { 14pt } else { 12pt }
     let panel_max = p => p.at("items", default: ()).fold(0.0, (m, it) => calc.max(m, float(it.at("value", default: 0))))
     let shared_max = if independent-scale { none } else if shared-max != auto {
@@ -2491,7 +2585,7 @@
           _tufte_fmt_num(it.at("value", default: 0)) + unit_suffix
         }
         let col = _tone_pair(cfg, it.at("tone", default: "accent")).fg
-        cells.push(text(size: label_sz, fill: cfg.ink, lbl))
+        cells.push(text(size: row_text_sz, fill: cfg.ink, lbl))
         cells.push(block(
           width: 100%,
           height: bar_h,
@@ -2504,7 +2598,7 @@
             align(left, block(width: frac * 100%, height: bar_h, radius: 1.5pt, fill: col))
           }
         ])
-        cells.push(text(size: label_sz, weight: "bold", fill: cfg.ink, _tufte_num(disp)))
+        cells.push(text(size: row_text_sz, weight: "bold", fill: cfg.ink, _tufte_num(disp)))
       }
       block(
         width: 100%,
@@ -2514,11 +2608,11 @@
         fill: if is_tufte { none } else { cfg.bg },
       )[
         #if p_title != "" {
-          text(size: label_sz, weight: "bold", fill: cfg.ink, p_title)
+          text(size: row_text_sz, weight: "bold", fill: cfg.ink, p_title)
           v(5pt)
         }
         #if independent-scale {
-          text(size: label_sz, fill: cfg.muted, _tufte_num("0 – " + _tufte_fmt_num(denom) + unit_suffix))
+          text(size: if is_deck { label_sz } else { row_text_sz }, fill: cfg.muted, _tufte_num("0 – " + _tufte_fmt_num(denom) + unit_suffix))
           v(5pt)
         }
         #if p_items.len() > 0 {
@@ -2558,10 +2652,11 @@
   }
 }
 
-#let timeline(items: (), id: none) = {
+#let timeline(items: (), variant: "auto", id: none) = {
+  assert(variant in ("auto", "track", "cards"), message: "timeline variant must be auto, track, or cards")
   _check_items("timeline items", items)
   for (i, it) in items.enumerate() {
-    for key in ("date", "title", "detail") {
+    for key in ("date", "title", "detail", "status") {
       if key in it { _check_text("timeline items[" + str(i) + "]." + key, it.at(key)) }
     }
   }
@@ -2569,8 +2664,64 @@
     let cfg = _sculta_state.get()
     let in_hero = _sculta_hero_stack.get().last()
     let defaults = _format_defaults(cfg.format)
-    let label_sz = calc.max(cfg.min_font, defaults.floor)
-    let is_landscape = cfg.format == "deck-16x9" or cfg.format == "deck-4x3"
+    let is_landscape = cfg.format in ("deck-16x9", "deck-4x3")
+    let label_sz = calc.max(cfg.min_font, defaults.floor, if is_landscape { 11.5pt } else { 0pt })
+    let has_status = it => "status" in it and it.status != none and it.status != ""
+    let track_gutter = 14pt
+    let card_inset = 10pt
+    let title_sz = calc.max(defaults.body + if is_landscape { 1pt } else { 0pt }, label_sz)
+    let detail_sz = if is_landscape { calc.max(defaults.body - 1pt, 13pt, label_sz) } else { label_sz }
+    // Measure words in their rendered styles, including the padding on badges.
+    // Keep rich content intact since its break opportunities are unknown.
+    let words_fit = (value, width, render) => {
+      if value == none or value == "" { return true }
+      let words = if type(value) == str { value.split(regex("\\s+")) } else { (value,) }
+      words.all(word => measure(render(word)).width <= width)
+    }
+    let items_fit = (width, track: false) => {
+      let date_node = if track { word => text(size: label_sz, weight: "bold", upper(word)) } else { badge }
+      items.all(it => {
+        (
+          words_fit(it.at("date", default: none), width, date_node) and
+          words_fit(it.at("title", default: none), width, word => text(size: title_sz, weight: "bold", word)) and
+          words_fit(it.at("status", default: none), width, badge)
+        )
+      })
+    }
+    let render_track = col_w => {
+      let n = items.len()
+      let dot_r = 5.5pt
+      let rail = if in_hero { cfg.hero_border } else { cfg.divider }
+      let ring = if in_hero { cfg.hero_bg } else { cfg.bg }
+      let title_col = if in_hero { cfg.hero_ink } else { cfg.ink }
+      let detail_col = if in_hero { cfg.hero_muted } else { cfg.muted }
+      block(width: 100%, breakable: false)[
+        #place(left + top, dx: dot_r, dy: dot_r, line(length: (n - 1) * (col_w + track_gutter), stroke: 1.5pt + rail))
+        #std.grid(
+          columns: items.map(_ => 1fr),
+          column-gutter: track_gutter,
+          ..items.map(it => {
+            let tone = it.at("tone", default: "accent")
+            let fg = if in_hero { cfg.hero_accent } else { _tone_pair(cfg, tone).fg }
+            let badge_tone = if in_hero { "hero" } else { tone }
+            let date = it.at("date", default: none)
+            let title = it.at("title", default: none)
+            let detail = it.at("detail", default: none)
+            std.stack(
+              dir: ttb,
+              spacing: 7pt,
+              circle(radius: dot_r, fill: fg, stroke: 1.5pt + ring),
+              ..if date != none { (text(size: label_sz, weight: "bold", fill: fg, upper(date)),) } else { () },
+              ..if title != none { (text(size: title_sz, weight: "bold", fill: title_col, title),) } else { () },
+              ..if detail != none and detail != "" {
+                (text(size: detail_sz, fill: detail_col, detail),)
+              } else { () },
+              ..if has_status(it) { (badge(it.status, tone: badge_tone),) } else { () },
+            )
+          }),
+        )
+      ]
+    }
     let render_card = (it, height: auto) => {
       let tone = it.at("tone", default: "accent")
       let pair = _tone_pair(cfg, tone)
@@ -2583,15 +2734,19 @@
         edge: "top",
         strip: 3pt,
         height: height,
-        inset: 10pt,
+        inset: card_inset,
         breakable: false,
       )[
         #badge(it.at("date", default: ""), tone: tone)
         #v(6pt)
-        #text(size: calc.max(defaults.body, label_sz), weight: "bold", fill: cfg.ink, it.at("title", default: ""))
-        #if "detail" in it and it.detail != "" {
+        #text(size: title_sz, weight: "bold", fill: cfg.ink, it.at("title", default: ""))
+        #if "detail" in it and it.detail != none and it.detail != "" {
           v(4pt)
-          text(size: label_sz, fill: cfg.muted, it.detail)
+          text(size: detail_sz, fill: cfg.muted, it.detail)
+        }
+        #if has_status(it) {
+          v(6pt)
+          badge(it.status, tone: tone)
         }
       ]
     }
@@ -2612,10 +2767,14 @@
         )[
           #badge(it.at("date", default: ""), tone: date_tone)
           #h(8pt)
-          #text(size: calc.max(defaults.body, label_sz), weight: "bold", fill: title_col, it.at("title", default: ""))
-          #if "detail" in it and it.detail != "" {
+          #text(size: title_sz, weight: "bold", fill: title_col, it.at("title", default: ""))
+          #if "detail" in it and it.detail != none and it.detail != "" {
             v(3pt)
-            text(size: label_sz, fill: detail_col, it.detail)
+            text(size: detail_sz, fill: detail_col, it.detail)
+          }
+          #if has_status(it) {
+            v(6pt)
+            badge(it.status, tone: date_tone)
           }
         ]
       }),
@@ -2624,30 +2783,36 @@
       #_container_tag(id, "timeline")
       #if is_landscape and items.len() > 0 {
         layout(avail => {
-          if avail.width >= items.len() * 135pt {
-            let gutter = 12pt
-            let col_w = (avail.width - gutter * (items.len() - 1)) / items.len()
-            let row_h = if col_w > 20pt and items.len() >= 2 {
-              calc.max(..items.map(it => measure(width: col_w, render_card(it)).height))
+          let min_width = if variant == "track" { 100pt } else { 125pt }
+          let n = items.len()
+          let track_w = (avail.width - track_gutter * (n - 1)) / n
+          let card_gutter = 12pt
+          let card_w = (avail.width - card_gutter * (n - 1)) / n
+          let pair_gutter = 10pt
+          let pair_w = (avail.width - pair_gutter) / 2
+          let fits_cards = w => variant != "auto" or items_fit(w - 2 * card_inset)
+          if variant != "cards" and n >= 2 and avail.width >= n * min_width and (variant == "track" or items_fit(track_w, track: true)) {
+            render_track(track_w)
+          } else if avail.width >= n * 135pt and fits_cards(card_w) {
+            let row_h = if n >= 2 {
+              calc.max(..items.map(it => measure(width: card_w, render_card(it)).height))
             } else {
               auto
             }
             std.grid(
               columns: items.map(_ => 1fr),
-              column-gutter: gutter,
+              column-gutter: card_gutter,
               ..items.map(it => render_card(it, height: row_h)),
             )
-          } else if items.len() >= 3 and avail.width >= 270pt {
-            let gutter = 10pt
-            let col_w = (avail.width - gutter) / 2
+          } else if n >= 3 and avail.width >= 270pt and fits_cards(pair_w) {
             let num_rows = calc.ceil(items.len() / 2)
             let cards = ()
             for r in range(num_rows) {
               let start = r * 2
               let stop = calc.min(start + 2, items.len())
               let row_items = items.slice(start, stop)
-              let row_h = if row_items.len() >= 2 and col_w > 20pt {
-                calc.max(..row_items.map(it => measure(width: col_w, render_card(it)).height))
+              let row_h = if row_items.len() >= 2 {
+                calc.max(..row_items.map(it => measure(width: pair_w, render_card(it)).height))
               } else {
                 auto
               }
@@ -2657,8 +2822,7 @@
             }
             std.grid(
               columns: (1fr, 1fr),
-              column-gutter: gutter,
-              row-gutter: 10pt,
+              gutter: pair_gutter,
               ..cards,
             )
           } else {
@@ -2748,6 +2912,7 @@
   context {
     let cfg = _sculta_state.get()
     let is_tufte = variant == "tufte"
+    let is_dark = cfg.theme in ("slate-dark", "midnight-dark")
     let has_headers = headers.len() > 0
     let col_spec = if columns == auto and has_headers {
       headers.map(_ => 1fr)
@@ -2794,7 +2959,16 @@
       (x: 10pt, y: 8pt)
     }
     let tbl_stroke = if variant == "boxed" {
-      0.5pt + cfg.border
+      (x, y) => if has_headers and y == 0 and x == hl {
+        if is_dark {
+          (top: 2pt + cfg.accent, bottom: 1.5pt + cfg.accent, x: 0.5pt + cfg.border)
+        } else {
+          (top: 0.5pt + cfg.accent, bottom: 0.5pt + cfg.accent, x: 0.5pt + cfg.border)
+        }
+      } else if is_dark and has_headers and y == 1 and x == hl {
+        // The next row's top stroke takes precedence over the header's bottom stroke.
+        (top: 1.5pt + cfg.accent, rest: 0.5pt + cfg.border)
+      } else { 0.5pt + cfg.border }
     } else if is_tufte {
       (x, y) => if has_headers and y == 0 {
         if hl != none and x == hl {
@@ -2835,7 +3009,7 @@
       (x, _) => if hl != none and x == hl { cfg.accent_soft } else { none }
     } else {
       (x, y) => if has_headers and y == 0 {
-        if hl != none and x == hl { cfg.accent_soft } else { cfg.surface_alt }
+        if x != hl { cfg.surface_alt } else if is_dark { cfg.accent_soft } else { cfg.accent }
       } else if hl != none and x == hl {
         cfg.accent_soft
       } else if calc.odd(y) {
@@ -2844,10 +3018,11 @@
         cfg.bg
       }
     }
-    let hdr_nodes = headers.enumerate().map(((i, h)) => {
-      let fg = if hl != none and i == hl { cfg.accent } else { cfg.ink }
+    let header_text = (i, h) => {
+      let fg = if i != hl { cfg.ink } else if is_tufte { cfg.accent } else if is_dark { cfg.hero_accent } else { cfg.on_accent }
       text(weight: "bold", fill: fg)[#h]
-    })
+    }
+    let hdr_nodes = headers.enumerate().map(((i, h)) => header_text(i, h))
     let has_table_structural = flat_cells.any(c => type(c) == content and c.func() in (table.cell, table.header, table.footer))
     let has_panel_cell = headers.any(_contains_panel) or flat_cells.any(_contains_panel)
     let auto_proportional = columns == auto and has_headers and col_count >= 2 and not has_table_structural and not has_panel_cell
@@ -2884,10 +3059,7 @@
               let hres = _cell_min_width_sound(
                 headers.at(i),
                 hdr_nodes.at(i),
-                r => {
-                  let fg = if hl != none and i == hl { cfg.accent } else { cfg.ink }
-                  text(weight: "bold", fill: fg)[#r]
-                },
+                r => header_text(i, r),
               )
               if not hres.ok {
                 fallback_equal = true
@@ -3029,9 +3201,11 @@
     let defaults = _format_defaults(cfg.format)
     let is_deck = cfg.format == "deck-16x9" or cfg.format == "deck-4x3"
     let cap_sz = if is_deck {
-      calc.max(defaults.floor, cfg.min_font)
+      calc.max(12pt, defaults.floor, cfg.min_font)
     } else {
-      calc.max(cfg.body_font - 1.5pt, defaults.floor, cfg.min_font)
+      // Maintain the established 17.5pt poster caption scale.
+      let offset = if cfg.format == "poster-a1" and cfg.body_font == defaults.body { 3.5pt } else { 1.5pt }
+      calc.max(cfg.body_font - offset, defaults.floor, cfg.min_font)
     }
     let cap_col = if in_hero { cfg.hero_muted } else { cfg.muted }
     // Include the caption's descenders in the tagged block's layout bounds.
