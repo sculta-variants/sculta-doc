@@ -1330,7 +1330,39 @@
   }
 }
 
+// Validate public arguments before passing them to Typst layout and numeric functions.
+#let _check_text(arg, v) = {
+  assert(v == none or type(v) in (str, symbol, content), message: arg + " must be none, a string, a symbol, or content")
+}
+
+#let _is_track(v) = v == auto or type(v) in (length, ratio, relative, fraction)
+
+#let _check_height(arg, v) = {
+  assert(_is_track(v), message: arg + " must be auto, a relative or absolute length, or a fraction")
+}
+
+#let _check_tracks(arg, tracks) = {
+  assert(type(tracks) == array and tracks.len() > 0, message: arg + " must be a nonempty array of column widths")
+  for w in tracks {
+    assert(_is_track(w), message: arg + " contains an invalid column width")
+  }
+}
+
+#let _check_columns(arg, columns) = {
+  if type(columns) == int {
+    assert(columns > 0, message: arg + " must be positive")
+  } else {
+    _check_tracks(arg, if type(columns) == array { columns } else { (columns,) })
+  }
+}
+
+#let _check_equal_height(name, v) = {
+  assert(v == auto or type(v) == bool, message: name + " equal-height must be auto, true, or false")
+}
+
 #let cols(gutter: 18pt, widths: auto, equal-height: auto, id: none, ..children) = {
+  _check_equal_height("cols", equal-height)
+  if widths != auto { _check_tracks("cols widths", widths) }
   _tag(id, "cols")
   let items = children.pos()
   let col_spec = if widths == auto {
@@ -1344,6 +1376,8 @@
 }
 
 #let grid(columns: 2, gutter: 14pt, row-gutter: 14pt, equal-height: auto, id: none, ..children) = {
+  _check_equal_height("grid", equal-height)
+  _check_columns("grid columns", columns)
   _tag(id, "grid")
   let items = children.pos()
   let col_count = if type(columns) == int {
@@ -1427,6 +1461,59 @@
     _resolve_grid_panel(cfg, height, row_info, render_panel)
   }]
 
+#let _check_number(arg, v) = {
+  // Preserve numeric strings accepted by float(), but reject booleans and non-finite values.
+  let numeric = type(v) in (int, float, decimal, ratio) or (
+    type(v) == str and v.match(regex("^[+−-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+−-]?[0-9]+)?$")) != none
+  )
+  assert(numeric and calc.abs(float(v)) < float.inf, message: arg + " must be a finite number")
+}
+
+#let _check_scalar(arg, v) = {
+  assert(type(v) in (str, symbol, int, float, decimal), message: arg + " must be a string, symbol, or number")
+}
+
+#let _check_items(arg, items, required: (), optional: ()) = {
+  assert(type(items) == array, message: arg + " must be an array of dictionaries")
+  for (i, it) in items.enumerate() {
+    let path = arg + "[" + str(i) + "]"
+    assert(type(it) == dictionary, message: path + " must be a dictionary")
+    if "label" in it { _check_text(path + ".label", it.label) }
+    for key in required + optional {
+      if key in required or key in it {
+        _check_number(path + "." + key, it.at(key, default: none))
+      }
+    }
+    for key in ("display", "left-display", "right-display") {
+      if key in it {
+        _check_scalar(path + "." + key, it.at(key))
+      }
+    }
+  }
+}
+
+#let _check_chart(name, title, unit) = {
+  _check_text(name + " title", title)
+  _check_text(name + " unit", unit)
+}
+
+#let _check_bars(arg, items, independent: false) = {
+  _check_items(arg, items, optional: ("value", "pct"))
+  for (i, it) in items.enumerate() {
+    let path = "SCALE_INTEGRITY: " + arg + "[" + str(i) + "]"
+    assert("value" in it or "pct" in it or "display" in it, message: path + " needs a value, pct, or display")
+    if "value" in it and float(it.value) < 0 {
+      panic(path + ".value must be nonnegative, got " + repr(it.value))
+    }
+    if "pct" in it and (float(it.pct) < 0 or float(it.pct) > 1) {
+      panic(path + ".pct must be in 0.0..=1.0, got " + repr(it.pct))
+    }
+    if independent and "pct" in it and "value" not in it {
+      panic(path + ".value is required to scale a percentage independently")
+    }
+  }
+}
+
 #let _tufte_num(val) = {
   if type(val) == str {
     let normalized = val.replace(
@@ -1444,7 +1531,9 @@
 #let _tufte_fmt_num(v) = {
   let f = float(v)
   let r = calc.round(f, digits: 2)
-  if r == calc.floor(r) {
+  if calc.abs(f) >= 1e-9 and r == 0 {
+    str(calc.round(f, digits: 2 - calc.floor(calc.log(calc.abs(f)))))
+  } else if r == calc.floor(r) {
     str(int(r))
   } else {
     str(r)
@@ -1452,18 +1541,23 @@
 }
 
 #let _tufte_unit_suffix(unit) = {
-  if unit == "%" { "%" } else if unit != "" { " " + unit } else { "" }
+  if unit == none or unit == "" { "" } else if unit == "%" { "%" } else { " " + unit }
 }
 
-#let _tufte_ref(reference) = {
+#let _tufte_ref(name, reference) = {
   if reference == none {
     none
   } else if type(reference) == dictionary {
+    _check_number(name + " reference.value", reference.at("value", default: none))
+    if "label" in reference {
+      _check_scalar(name + " reference.label", reference.label)
+    }
     (
       value: float(reference.at("value")),
       label: str(reference.at("label", default: _tufte_fmt_num(reference.at("value")))),
     )
   } else {
+    _check_number(name + " reference", reference)
     (
       value: float(reference),
       label: _tufte_fmt_num(reference),
@@ -1471,15 +1565,18 @@
   }
 }
 
-#let _tufte_provenance(n: none, denominator: none, source: none) = {
+#let _tufte_provenance(name, n: none, denominator: none, source: none) = {
   let parts = ()
   if n != none {
+    _check_scalar(name + " n", n)
     parts.push("n = " + str(n))
   }
   if denominator != none {
+    _check_scalar(name + " denominator", denominator)
     parts.push("denom: " + str(denominator))
   }
   if source != none {
+    _check_scalar(name + " source", source)
     parts.push("Source: " + str(source))
   }
   if parts.len() > 0 { parts.join(" · ") } else { none }
@@ -1512,8 +1609,7 @@
   }
 }
 
-#let _tufte_check_bar_frac(it, denom) = {
-  let lbl = str(it.at("label", default: ""))
+#let _tufte_check_bar_frac(name, it, denom) = {
   let has_val = "value" in it
   let has_pct = "pct" in it
   let val = float(it.at("value", default: 0))
@@ -1521,7 +1617,7 @@
     let expected = val / denom
     let given = float(it.pct)
     if calc.abs(given - expected) > 0.02 {
-      panic("SCALE_INTEGRITY: bar-chart item '" + lbl + "' pct disagrees with value/max")
+      panic("SCALE_INTEGRITY: " + name + " item " + repr(it.at("label", default: "")) + " pct disagrees with value/max")
     }
     calc.max(0.0, calc.min(1.0, expected))
   } else if has_pct {
@@ -1570,6 +1666,12 @@
 ) = [#metadata("sculta-panel")<sculta-panel>#context {
     let cfg = _sculta_state.get()
     let defaults = _format_defaults(cfg.format)
+    _check_height("metric height", height)
+    _check_text("metric value", value)
+    _check_text("metric label", label)
+    if delta != none { _check_text("metric delta", delta) }
+    if context-note != none { _check_text("metric context-note", context-note) }
+    if sparkline != none { _check_text("metric sparkline", sparkline) }
     let is_hero = variant == "hero"
     let is_tufte = variant == "tufte"
     let pair = _tone_pair(cfg, tone)
@@ -1581,7 +1683,7 @@
     let delta_tone = if is_hero { "hero" } else { tone }
     let floor_sz = calc.max(defaults.floor, cfg.min_font)
     let label_sz = calc.max(defaults.body - 0.5pt, floor_sz)
-    let prov = _tufte_provenance(denominator: denominator, source: source)
+    let prov = _tufte_provenance("metric", denominator: denominator, source: source)
     let spacing = if cfg.format == "poster-a1" { 14pt } else if cfg.format == "deck-16x9" or cfg.format == "deck-4x3" { 8pt } else { 6pt }
     let metric_inset = if cfg.format == "deck-16x9" or cfg.format == "deck-4x3" { (x: 14pt, y: 14pt) } else { 12pt }
     let inner = std.stack(
@@ -1683,6 +1785,11 @@
   height: auto,
   id: none,
 ) = {
+  _check_chart("bar-chart", title, unit)
+  _check_height("bar-chart height", height)
+  _check_bars("bar-chart items", items)
+  if max-val != auto { _check_number("bar-chart max-val", max-val) }
+  assert(type(min-sliver) == bool, message: "bar-chart min-sliver must be true or false")
   let _render_bar_chart = () => context {
     let cfg = _sculta_state.get()
     let defaults = _format_defaults(cfg.format)
@@ -1690,9 +1797,11 @@
     let is_tufte = variant == "tufte"
     let label_sz = calc.max(cfg.min_font, defaults.floor)
     let row_text_sz = if is_deck { calc.max(defaults.body - 1pt, label_sz) } else { label_sz }
-    let ref_obj = _tufte_ref(reference)
-    let all_pct_only = items.len() > 0 and items.all(it => "pct" in it and "value" not in it)
-    let any_pct_only = items.any(it => "pct" in it and "value" not in it)
+    let ref_obj = _tufte_ref("bar-chart", reference)
+    // Display-only rows have no magnitude and do not determine the scale.
+    let data = items.filter(it => "value" in it or "pct" in it)
+    let all_pct_only = data.len() > 0 and data.all(it => "pct" in it and "value" not in it)
+    let any_pct_only = data.any(it => "pct" in it and "value" not in it)
     if any_pct_only and not all_pct_only {
       panic("SCALE_INTEGRITY: bar-chart cannot mix pct-only and value items on one scale")
     }
@@ -1703,14 +1812,8 @@
       if ref_obj != none and (ref_obj.value < 0.0 or ref_obj.value > 1.0) {
         panic("SCALE_INTEGRITY: bar-chart with pct-only items requires reference in 0.0..=1.0 (or supply numeric 'value' fields)")
       }
-      for it in items {
-        let p = float(it.pct)
-        if p < 0.0 or p > 1.0 {
-          panic("SCALE_INTEGRITY: bar-chart pct-only item '" + it.at("label", default: "") + "' must be in 0.0..=1.0 (use 'value' for raw numbers)")
-        }
-      }
     }
-    let raw_vals = items.map(it => float(it.at("value", default: 0)))
+    let raw_vals = data.map(it => float(it.at("value", default: 0)))
     let max_raw = if raw_vals.len() > 0 { calc.max(..raw_vals) } else { 0.0 }
     let all_pct_range = not all_pct_only and raw_vals.len() > 0 and raw_vals.all(v => v >= 0.0 and v <= 100.0) and max_raw >= 10.0
     let display_matches_pct = it => {
@@ -1719,8 +1822,8 @@
       if m == none { return false }
       calc.abs(float(m.captures.first()) - float(it.at("value", default: 0))) <= 0.5
     }
-    let unit_pct_ok = unit == "%" and items.all(it => "display" not in it or display_matches_pct(it))
-    let all_pct_display = items.len() > 0 and items.all(display_matches_pct)
+    let unit_pct_ok = unit == "%" and data.all(it => "display" not in it or display_matches_pct(it))
+    let all_pct_display = data.len() > 0 and data.all(display_matches_pct)
     let is_pct_chart = all_pct_range and (unit_pct_ok or all_pct_display)
     let base_max = if all_pct_only {
       1.0
@@ -1728,8 +1831,8 @@
       float(max-val)
     } else if is_pct_chart {
       100.0
-    } else if items.len() > 0 {
-      calc.max(..items.map(it => float(it.at("value", default: 1))))
+    } else if data.len() > 0 {
+      max_raw
     } else {
       1.0
     }
@@ -1754,14 +1857,14 @@
     } else {
       _tufte_fmt_num(denom) + _tufte_unit_suffix(unit)
     }
-    let fracs = items.map(it => _tufte_check_bar_frac(it, denom))
+    let fracs = items.map(it => _tufte_check_bar_frac("bar-chart", it, denom))
     let has_sliver = min-sliver and fracs.any(f => f > 0.0 and f < 0.015)
     let unit_suffix = _tufte_unit_suffix(unit)
-    let prov = _tufte_provenance(n: n, denominator: denominator, source: source)
+    let prov = _tufte_provenance("bar-chart", n: n, denominator: denominator, source: source)
     let bar_h = if cfg.format == "poster-a1" { 20pt } else if is_deck { 15pt } else { 10pt }
     let row_gap = if is_deck { 10pt } else { 8pt }
     let panel_inset = if is_deck { 14pt } else { 12pt }
-    let show_rail = is_tufte or ref_obj != none or unit != "" or has_sliver or prov != none
+    let show_rail = is_tufte or ref_obj != none or unit_suffix != "" or has_sliver or prov != none
     let row_info = _sculta_grid_row.get().last()
     let chart_inner = [
       #if title != none {
@@ -1774,7 +1877,7 @@
         } else if "value" not in it and "pct" in it {
           _tufte_fmt_num(float(it.pct) * 100.0) + "%"
         } else {
-          str(it.at("value", default: "")) + unit
+          (if type(it.value) == ratio { str(float(it.value)) } else { str(it.value) }) + unit
         })
         let cells = ()
         if ref_obj != none and ref_frac != none {
@@ -1841,7 +1944,7 @@
           let val_col = if avail.width != float.inf * 1pt and avail.width > 60pt {
             let cap_w = avail.width * 0.28
             let max_disp_w = calc.max(..disps.map(d => measure(text(size: row_text_sz, weight: "bold", _tufte_num(d))).width))
-            if max_disp_w > cap_w {
+            if max_disp_w > cap_w and disps.all(d => type(d) == str) {
               let word_widths = disps
                 .map(d => d.split(regex("[ \\t\\n\\r]+")).filter(w => w != ""))
                 .flatten()
@@ -1902,17 +2005,35 @@
   label-last: none,
   id: none,
 ) = {
+  assert(type(values) == array, message: "sparkline values must be an array of numbers")
+  for (i, v) in values.enumerate() { _check_number("sparkline values[" + str(i) + "]", v) }
+  assert(type(show-endpoints) == bool, message: "sparkline show-endpoints must be true or false")
+  if show-band != none {
+    assert(type(show-band) == array and show-band.len() == 2, message: "sparkline show-band must contain two numbers")
+    for v in show-band { _check_number("sparkline show-band", v) }
+  }
+  _check_text("sparkline label-last", label-last)
   context {
+    let absolute = (arg, v) => {
+      let resolved = if type(v) == length { v.to-absolute() } else { none }
+      assert(resolved != none and resolved > 0pt, message: "sparkline " + arg + " must be a positive length")
+      resolved
+    }
+    let width = absolute("width", width)
+    let height = absolute("height", height)
     let cfg = _sculta_state.get()
     let defaults = _format_defaults(cfg.format)
     let col = _tone_pair(cfg, tone).fg
     let floor_sz = calc.max(cfg.min_font, defaults.floor)
     let lbl_sz = calc.max(text.size * 0.9, floor_sz)
-    let vals = if type(values) == array { values.map(v => float(v)) } else { () }
-    let has_band = type(show-band) == array and show-band.len() == 2
+    let vals = values.map(v => float(v))
+    let has_band = show-band != none
+    let mark_points = show-endpoints or vals.len() == 1
     let plot = box(width: width, height: height, baseline: 20%)[
       #_tag(id, "sparkline")
-      #if vals.len() > 0 {
+      #if vals.len() == 0 {
+        place(top + left, dy: height / 2 - 0.35pt, rect(width: width, height: 0.7pt, fill: cfg.divider))
+      } else {
         let all_y = vals
         if has_band {
           all_y = all_y + (float(show-band.at(0)), float(show-band.at(1)))
@@ -1921,8 +2042,8 @@
         let y_max = calc.max(..all_y)
         let span = y_max - y_min
         let y_frac = v => if span > 0.0 { (float(v) - y_min) / span } else { 0.5 }
-        let pad_x = if show-endpoints { 2.5pt } else { 0.5pt }
-        let pad_y = if show-endpoints { 2.5pt } else { 1pt }
+        let pad_x = if mark_points { 2.5pt } else { 0.5pt }
+        let pad_y = if mark_points { 2.5pt } else { 1pt }
         let iw = calc.max(1pt, width - 2 * pad_x)
         let ih = calc.max(1pt, height - 2 * pad_y)
         let pt_y = v => pad_y + (1.0 - y_frac(v)) * ih
@@ -1953,7 +2074,7 @@
             curve(stroke: (paint: col, thickness: 1.1pt, cap: "round", join: "round"), ..cmds),
           )
         }
-        if show-endpoints {
+        if mark_points {
           let r_start = if vals.len() == 1 { 1.8pt } else { 1.3pt }
           place(
             top + left,
@@ -1972,13 +2093,6 @@
             )
           }
         }
-      } else {
-        place(
-          top + left,
-          dx: 0pt,
-          dy: height / 2 - 0.35pt,
-          rect(width: width, height: 0.7pt, fill: cfg.divider),
-        )
       }
     ]
     if label-last != none {
@@ -2002,6 +2116,11 @@
   variant: "tufte",
   id: none,
 ) = {
+  _check_chart("dot-interval", title, unit)
+  _check_items("dot-interval items", items, required: ("value",), optional: ("lo", "hi"))
+  if min-val != auto { _check_number("dot-interval min-val", min-val) }
+  if max-val != auto { _check_number("dot-interval max-val", max-val) }
+  assert(type(zero-base) == bool, message: "dot-interval zero-base must be true or false")
   context {
     let cfg = _sculta_state.get()
     let defaults = _format_defaults(cfg.format)
@@ -2009,9 +2128,9 @@
     let is_tufte = variant == "tufte"
     let label_sz = calc.max(cfg.min_font, defaults.floor)
     let row_text_sz = if is_deck { calc.max(defaults.body - 1pt, label_sz) } else { label_sz }
-    let ref_obj = _tufte_ref(reference)
+    let ref_obj = _tufte_ref("dot-interval", reference)
     let unit_suffix = _tufte_unit_suffix(unit)
-    let prov = _tufte_provenance(n: n, source: source)
+    let prov = _tufte_provenance("dot-interval", n: n, source: source)
     let track_h = if cfg.format == "poster-a1" { 18pt } else if is_deck { 14pt } else { 12pt }
     let dot_r = if cfg.format == "poster-a1" { 4pt } else { 3pt }
     let row_gap = if is_deck { 9pt } else { 7pt }
@@ -2176,6 +2295,10 @@
   variant: "tufte",
   id: none,
 ) = {
+  _check_chart("slopegraph", title, unit)
+  _check_items("slopegraph items", items, required: ("left", "right"))
+  _check_text("slopegraph left-label", left-label)
+  _check_text("slopegraph right-label", right-label)
   context {
     let cfg = _sculta_state.get()
     let defaults = _format_defaults(cfg.format)
@@ -2183,7 +2306,7 @@
     let is_tufte = variant == "tufte"
     let label_sz = calc.max(cfg.min_font, defaults.floor)
     let unit_suffix = _tufte_unit_suffix(unit)
-    let prov = _tufte_provenance(n: n, source: source)
+    let prov = _tufte_provenance("slopegraph", n: n, source: source)
     let panel_inset = if is_deck { 14pt } else { 12pt }
     _tufte_panel_wrap(cfg, is_tufte, panel_inset, id, "slopegraph")[
       #if title != none {
@@ -2318,12 +2441,25 @@
   title: none,
   unit: "",
   shared-max: auto,
+  independent-scale: false,
   gutter: 14pt,
   source: none,
   n: none,
   variant: "tufte",
   id: none,
 ) = {
+  _check_chart("small-multiples", title, unit)
+  assert(_is_track(gutter) or (type(gutter) == array and gutter.all(_is_track)), message: "small-multiples gutter must be a grid spacing or array of spacings")
+  assert(type(columns) == int and columns > 0, message: "small-multiples columns must be a positive integer")
+  assert(type(independent-scale) == bool, message: "small-multiples independent-scale must be true or false")
+  if shared-max != auto { _check_number("small-multiples shared-max", shared-max) }
+  assert(type(panels) == array, message: "small-multiples panels must be an array of dictionaries")
+  for (i, p) in panels.enumerate() {
+    let path = "small-multiples panels[" + str(i) + "]"
+    assert(type(p) == dictionary, message: path + " must be a dictionary")
+    if "title" in p { _check_text(path + ".title", p.title) }
+    _check_bars(path + ".items", p.at("items", default: ()), independent: independent-scale)
+  }
   context {
     let cfg = _sculta_state.get()
     let defaults = _format_defaults(cfg.format)
@@ -2331,31 +2467,24 @@
     let is_tufte = variant == "tufte"
     let label_sz = calc.max(cfg.min_font, defaults.floor)
     let unit_suffix = _tufte_unit_suffix(unit)
-    let prov = _tufte_provenance(n: n, source: source)
+    let prov = _tufte_provenance("small-multiples", n: n, source: source)
     let bar_h = if cfg.format == "poster-a1" { 14pt } else if is_deck { 10pt } else { 7.5pt }
     let panel_inset = if is_deck { 14pt } else { 12pt }
-    let all_vals = ()
-    for p in panels {
-      for it in p.at("items", default: ()) {
-        all_vals.push(float(it.at("value", default: 0)))
-      }
-    }
-    let computed_shared_max = if shared-max != auto {
+    let panel_max = p => p.at("items", default: ()).fold(0.0, (m, it) => calc.max(m, float(it.at("value", default: 0))))
+    let shared_max = if independent-scale { none } else if shared-max != auto {
       float(shared-max)
-    } else if all_vals.len() > 0 {
-      let m = calc.max(..all_vals)
-      if m > 0 { m } else { 1.0 }
     } else {
-      1.0
+      panels.fold(0.0, (m, p) => calc.max(m, panel_max(p)))
     }
-    let denom = if computed_shared_max > 0 { computed_shared_max } else { 1.0 }
+    let scale = m => if m > 0 { m } else { 1.0 }
     let render_mini = p => {
       let p_title = p.at("title", default: "")
       let p_items = p.at("items", default: ())
+      let denom = scale(if independent-scale { panel_max(p) } else { shared_max })
       let cells = ()
       for it in p_items {
         let lbl = it.at("label", default: "")
-        let frac = _tufte_check_bar_frac(it, denom)
+        let frac = _tufte_check_bar_frac("small-multiples", it, denom)
         let disp = if "display" in it {
           str(it.display)
         } else {
@@ -2388,6 +2517,10 @@
           text(size: label_sz, weight: "bold", fill: cfg.ink, p_title)
           v(5pt)
         }
+        #if independent-scale {
+          text(size: label_sz, fill: cfg.muted, _tufte_num("0 – " + _tufte_fmt_num(denom) + unit_suffix))
+          v(5pt)
+        }
         #if p_items.len() > 0 {
           std.grid(
             columns: (32%, 1fr, auto),
@@ -2412,7 +2545,11 @@
           ..panels.map(render_mini),
         )
         v(6pt)
-        let disclosure = "Shared scale: 0 – " + _tufte_fmt_num(denom) + unit_suffix
+        let disclosure = if independent-scale {
+          "Independent panel scales (0 – panel max)"
+        } else {
+          "Shared scale: 0 – " + _tufte_fmt_num(scale(shared_max)) + unit_suffix
+        }
         text(size: label_sz, fill: cfg.muted, _tufte_num(if prov != none { disclosure + " · " + prov } else { disclosure }))
       } else if prov != none {
         text(size: label_sz, fill: cfg.muted, _tufte_num(prov))
@@ -2422,6 +2559,12 @@
 }
 
 #let timeline(items: (), id: none) = {
+  _check_items("timeline items", items)
+  for (i, it) in items.enumerate() {
+    for key in ("date", "title", "detail") {
+      if key in it { _check_text("timeline items[" + str(i) + "]." + key, it.at(key)) }
+    }
+  }
   context {
     let cfg = _sculta_state.get()
     let in_hero = _sculta_hero_stack.get().last()
@@ -2530,6 +2673,11 @@
 }
 
 #let comparison(left-title: "Before", right-title: "After", equal-height: auto, id: none, left, right) = {
+  _check_equal_height("comparison", equal-height)
+  if left-title != none { _check_text("comparison left-title", left-title) }
+  if right-title != none { _check_text("comparison right-title", right-title) }
+  _check_text("comparison left", left)
+  _check_text("comparison right", right)
   _tag(id, "comparison")
   let cmp_body = context {
     let cmp_loc = here()
@@ -2579,6 +2727,24 @@
 }
 
 #let table-clean(columns: auto, headers: (), rows: (), align: auto, variant: "minimal", highlight-col: none, num-cols: (), id: none) = {
+  _check_columns("table-clean columns", columns)
+  let is_alignment = a => a == auto or type(a) == type(left) or type(a) == type(left + horizon)
+  assert(is_alignment(align) or type(align) == function or (type(align) == array and align.all(is_alignment)), message: "table-clean align must be an alignment, array of alignments, or function")
+  assert(type(headers) == array, message: "table-clean headers must be an array")
+  assert(type(rows) == array, message: "table-clean rows must be an array")
+  let num_col_list = if num-cols == none { () } else { num-cols }
+  let hl = if highlight-col == auto { none } else { highlight-col }
+  assert(type(num_col_list) == array and num_col_list.all(i => type(i) == int and i >= 0), message: "table-clean num-cols must be none or an array of nonnegative column indices")
+  assert(hl == none or (type(hl) == int and hl >= 0), message: "table-clean highlight-col must be none, auto, or a nonnegative column index")
+  let flat_cells = ()
+  for (r, row) in rows.enumerate() {
+    let cells = if type(row) == array { row.flatten() } else { (row,) }
+    for (c, cell) in cells.enumerate() {
+      let value = if type(cell) in (int, float, decimal) { str(cell) } else { cell }
+      _check_text("table-clean rows[" + str(r) + "][" + str(c) + "]", value)
+      flat_cells.push(value)
+    }
+  }
   context {
     let cfg = _sculta_state.get()
     let is_tufte = variant == "tufte"
@@ -2588,7 +2754,6 @@
     } else {
       columns
     }
-    let hl = if type(highlight-col) == int { highlight-col } else { none }
     let col_count = if type(col_spec) == array {
       col_spec.len()
     } else if type(col_spec) == int {
@@ -2596,8 +2761,6 @@
     } else {
       headers.len()
     }
-    let num_col_list = if type(num-cols) == array { num-cols } else { () }
-    let flat_cells = rows.flatten()
     let is_non_data = c => type(c) == content and c.func() in (table.hline, table.vline, table.header, table.footer)
     let data_cell_count = flat_cells.filter(c => not is_non_data(c)).len()
     let data_row_count = if col_count > 0 { calc.ceil(data_cell_count / col_count) } else { 0 }

@@ -3,6 +3,7 @@
 use sculta_core::mcp::{ExitCode, McpBackend, estimate_schema_tokens};
 use sculta_doc::frame::extract_document;
 use sculta_doc::mcp::ScultaDocMcp;
+use sculta_doc::render::export_svg;
 use sculta_doc::session::{DocSession, EvalRequest, InspectRequest, topic_reference};
 use sculta_doc::world::compile_source;
 
@@ -94,6 +95,7 @@ fn tufte_primitives_pass_all_four_themes_deck_and_letter() {
           ("Flat", "0.0", sparkline((5, 5, 5, 5), tone: "neutral"), "3.80"),
           ("Single", "-1.5", sparkline((7,), tone: "accent"), "3.50"),
           ("Empty", "0.0", sparkline((), tone: "neutral"), "0.00"),
+          ("Point", "0.0", sparkline((42,), show-endpoints: false, tone: "neutral"), "0.00"),
         ),
       )
     ]
@@ -551,6 +553,12 @@ fn small_multiples_shared_scale_uses_global_max_and_unicode_minus() {
 "##;
     assert_clean(doc, "small-multiples shared scale");
     let comp = compile_source(doc, None).expect("compile small-multiples");
+    let explicit = doc.replace("columns: 2,", "columns: 2, independent-scale: false,");
+    let shared = compile_source(&explicit, None).expect("compile explicit shared scale");
+    assert_eq!(
+        export_svg(&comp.document, 0).expect("default scale SVG"),
+        export_svg(&shared.document, 0).expect("explicit shared scale SVG"),
+    );
     let ext = extract_document(&comp.document, Some(&comp.main_source));
     let texts: String = ext.pages[0]
         .texts
@@ -584,6 +592,256 @@ fn small_multiples_shared_scale_uses_global_max_and_unicode_minus() {
 }
 
 #[test]
+fn independent_scales_label_each_panel_and_scale_bars_to_local_maxima() {
+    // Equal display widths make the two bar tracks identical.
+    let doc = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "deck-16x9")[
+  #slide(title: "Independent scales")[
+    #small-multiples(
+      independent-scale: true, shared-max: 500, unit: "ms", source: "sample",
+      panels: (
+        (title: "Fast", items: ((label: "Peak", value: 10, display: "010 ms"),)),
+        (title: "Slow", items: ((label: "Peak", value: 100, display: "100 ms"),)),
+        (title: "Idle", items: ((label: "Zero", value: 0),)),
+      ),
+    )
+  ]
+]
+"##;
+    assert_clean(doc, "independent panel scales");
+    let comp = compile_source(doc, None).expect("compile independent scales");
+    let ext = extract_document(&comp.document, Some(&comp.main_source));
+    let page = &ext.pages[0];
+    let text = page
+        .texts
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    for expected in [
+        "0 – 10 ms",
+        "0 – 100 ms",
+        "0 – 1 ms",
+        "Independent panel scales (0 – panel max)",
+        "Source: sample",
+    ] {
+        assert!(text.contains(expected), "missing {expected} in {text}");
+    }
+    assert!(!text.contains("Shared scale"), "{text}");
+    let widths: Vec<_> = page
+        .shapes
+        .iter()
+        .filter(|s| {
+            (s.bbox.height() - 10.0).abs() < 0.1 && s.bbox.width() > 1.0 && s.fill_rgba.is_some()
+        })
+        .map(|s| s.bbox.width())
+        .collect();
+    assert_eq!(widths.len(), 2, "zero must emit no bar: {widths:?}");
+    assert!(
+        widths[0] > 200.0 && (widths[0] - widths[1]).abs() < 0.1,
+        "each peak should fill its track: {widths:?}"
+    );
+}
+
+#[test]
+fn singleton_sparkline_keeps_its_marker_with_endpoints_disabled() {
+    let doc = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter")[#sparkline((42,), show-endpoints: false)]
+"##;
+    let comp = compile_source(doc, None).expect("compile singleton sparkline");
+    let ext = extract_document(&comp.document, Some(&comp.main_source));
+    let markers = ext.pages[0].shapes.iter().filter(|s| {
+        s.fill_rgba.is_some_and(|rgba| rgba[3] > 0)
+            && (s.bbox.width() - 3.6).abs() < 0.01
+            && (s.bbox.height() - 3.6).abs() < 0.01
+    });
+    assert_eq!(
+        markers.count(),
+        1,
+        "expected one filled 1.8 pt radius marker"
+    );
+    let svg = export_svg(&comp.document, 0).expect("export sparkline");
+    assert!(
+        svg.contains("#1d4ed8"),
+        "missing accent marker in SVG: {svg}"
+    );
+}
+
+#[test]
+fn valid_primitive_arguments_preserve_typst_inputs() {
+    for call in [
+        r#"metric("5", label: none)"#,
+        r#"metric(sym.infinity, label: "x")"#,
+        "metric(none, label: sym.plus, delta: sym.minus, context-note: sym.degree)",
+        r#"metric("5", source: sym.star, denominator: sym.infinity)"#,
+        r#"metric("5", height: 25%)"#,
+        r#"metric("5", height: 1fr)"#,
+        "timeline(items: ((date: sym.star, title: sym.plus, detail: none),))",
+        "slopegraph(left-label: none, right-label: none, items: ((left: -2, right: 3),))",
+        "slopegraph(items: ((left: -1, right: 2, left-display: sym.minus, right-display: sym.plus),))",
+        "comparison(sym.minus, sym.plus)",
+        "sparkline((1, 2), width: 5em, height: 1.5em, label-last: sym.plus)",
+        "bar-chart(unit: none, items: ((value: 2,),))",
+        "bar-chart(unit: [ms], items: ((value: 2,),), height: 25%)",
+        "bar-chart(unit: sym.degree, items: ((value: 2,),), height: 1fr)",
+        "bar-chart(title: sym.star, items: ((label: none, value: 1, display: sym.plus),), reference: (value: 1, label: sym.minus), n: sym.infinity, source: none)",
+        "dot-interval(unit: [ms], items: ((label: sym.star, value: -2),))",
+        r#"table-clean(headers: ("A", "B"), rows: (("x", 2),), highlight-col: 1)"#,
+        r#"table-clean(columns: 2, rows: (("x", 2.5),), highlight-col: 1, num-cols: (1,))"#,
+        r#"table-clean(columns: 2, rows: ((sym.star, "2"),), num-cols: none, highlight-col: auto)"#,
+    ] {
+        let doc = format!(
+            r#"#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter")[#{call}]"#
+        );
+        assert_clean(&doc, call);
+    }
+}
+
+#[test]
+fn empty_and_display_only_data_are_valid_in_both_scale_modes() {
+    for independent in [false, true] {
+        let doc = format!(
+            r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter")[
+  #sparkline(())
+  #bar-chart(items: ((label: "Q3", display: "n/a"),))
+  #bar-chart(items: ((label: "Q3", display: "n/a"), (label: "Q4", pct: 0.5)))
+  #small-multiples(independent-scale: {independent}, panels: (
+    (title: "A"),
+    (title: "B", items: ()),
+    (title: "C", items: ((label: "Q3", display: "n/a"),)),
+    (title: "D", items: ((label: "Zero", value: 0), (label: "Also zero", value: "0"))),
+    (title: "E", items: ((label: "String", value: "2"),)),
+  ))
+]
+"##
+        );
+        assert_clean(&doc, "missing, display-only and zero data");
+        let comp = compile_source(&doc, None).expect("compile empty data");
+        let ext = extract_document(&comp.document, Some(&comp.main_source));
+        let page = &ext.pages[0];
+        assert_eq!(page.texts.iter().filter(|t| t.text == "n/a").count(), 3);
+        assert!(
+            page.shapes.iter().any(|s| {
+                (s.bbox.width() - 64.0).abs() < 0.01 && (s.bbox.height() - 0.7).abs() < 0.01
+            }),
+            "empty sparkline should draw a neutral divider"
+        );
+    }
+}
+
+#[test]
+fn tiny_nonzero_panel_maximum_keeps_significant_digits() {
+    let doc = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter")[
+  #small-multiples(independent-scale: true, panels: (
+    (title: "Tiny", items: ((value: 0.004), (value: 0.002))),
+  ))
+]
+"##;
+    let comp = compile_source(doc, None).expect("compile tiny independent scale");
+    let ext = extract_document(&comp.document, Some(&comp.main_source));
+    let labels: Vec<_> = ext.pages[0].texts.iter().map(|t| t.text.as_str()).collect();
+    assert!(labels.contains(&"0 – 0.004"), "{labels:?}");
+    assert!(!labels.contains(&"0 – 0"), "{labels:?}");
+}
+
+#[test]
+fn bad_primitive_arguments_name_the_primitive_and_field() {
+    for (call, expected) in [
+        ("sparkline((1,), width: -1em)", "sparkline width"),
+        ("sparkline((1,), height: 0pt)", "sparkline height"),
+        ("sparkline(42)", "sparkline values"),
+        (r#"sparkline((2, "bad"))"#, "sparkline values[1]"),
+        ("sparkline((1,), show-band: (1,))", "sparkline show-band"),
+        (
+            "bar-chart(items: ((value: -7,),))",
+            "bar-chart items[0].value must be nonnegative, got -7",
+        ),
+        ("bar-chart(items: (10,))", "bar-chart items[0]"),
+        ("bar-chart(reference: (:))", "bar-chart reference.value"),
+        (
+            "dot-interval(items: ((value: 1, hi: none),))",
+            "dot-interval items[0].hi",
+        ),
+        (
+            "slopegraph(items: ((left: 1,),))",
+            "slopegraph items[0].right",
+        ),
+        (
+            "small-multiples(panels: ((items: (1,)),))",
+            "small-multiples panels[0].items[0]",
+        ),
+        ("small-multiples(columns: 0)", "small-multiples columns"),
+        (
+            "small-multiples(panels: ((:), (items: ((value: 0), (value: -2)))))",
+            "small-multiples panels[1].items[1].value",
+        ),
+        (
+            r#"small-multiples(independent-scale: true, panels: ((items: ((value: "-1"),)),))"#,
+            "small-multiples panels[0].items[0].value",
+        ),
+        (
+            "small-multiples(panels: ((items: ((pct: 5),)),))",
+            "small-multiples panels[0].items[0].pct",
+        ),
+        (
+            "small-multiples(independent-scale: true, panels: ((items: ((value: 2, pct: 5),)),))",
+            "small-multiples panels[0].items[0].pct",
+        ),
+        (r#"small-multiples(gutter: "x")"#, "small-multiples gutter"),
+        (r#"metric("5", height: "x")"#, "metric height"),
+        (r#"bar-chart(height: "x")"#, "bar-chart height"),
+        (r#"metric("5", label: 2024)"#, "metric label"),
+        ("bar-chart(unit: (:))", "bar-chart unit"),
+        (
+            "bar-chart(items: ((label: 2024, value: 1),))",
+            "bar-chart items[0].label",
+        ),
+        (
+            "timeline(items: ((:), (detail: (:))))",
+            "timeline items[1].detail",
+        ),
+        (
+            r#"table-clean(rows: (("a", "b"), ("x", (:))))"#,
+            "table-clean rows[1][1]",
+        ),
+        ("table-clean(rows: 1)", "table-clean rows"),
+        ("metric(4.5)", "metric value"),
+        (r#"metric("ok", source: (:))"#, "metric source"),
+        ("table-clean(align: 12)", "table-clean align"),
+        (
+            "bar-chart(items: ((value: 0, pct: -0.01),))",
+            "bar-chart items[0].pct",
+        ),
+        ("comparison(left-title: 1)[a][b]", "comparison left-title"),
+        ("cols(widths: 1)[a][b]", "cols widths"),
+        ("grid(columns: 0)[a]", "grid columns"),
+    ] {
+        let code = format!(
+            r#"#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter")[#{call}]"#
+        );
+        let res = DocSession::new().eval(EvalRequest {
+            code,
+            strict: true,
+            ..EvalRequest::default()
+        });
+        assert_eq!(res.exit_code, ExitCode::EvalError, "{call}: {}", res.json);
+        let msg = res.json["errors"][0].as_str().expect("diagnostic");
+        assert!(
+            msg.contains(expected),
+            "{call}: expected {expected} in {msg}"
+        );
+    }
+}
+
+#[test]
 fn topic_reference_and_mcp_schema_budget_stay_clean() {
     let prim = topic_reference("primitives");
     let prim_str = prim.to_string();
@@ -592,6 +850,7 @@ fn topic_reference_and_mcp_schema_budget_stay_clean() {
         "sparkline",
         "slopegraph",
         "small-multiples",
+        "independent-scale: false",
         "min-sliver",
         "num-cols",
         "context-note",
@@ -672,13 +931,15 @@ fn stage161_layer3_polish_regressions() {
       #card(id: "tcard", title: "Drivers")[Expansion summary.]
     ]
   ]
-  #slide(title: "Stretched Hero Metric")[
-    #cols(gutter: 18pt, widths: (55fr, 45fr))[
-      #bar-chart(id: "mbc", title: "Adoption", items: ((label: "Q1", value: 2), (label: "Q2", value: 5), (label: "Q3", value: 8), (label: "Q4", value: 12)))
+  #let hero-row(stretch, chart-id, metric-id) = [
+    #cols(gutter: 18pt, widths: (55fr, 45fr), equal-height: stretch)[
+      #bar-chart(id: chart-id, title: "Adoption", items: ((label: "Q1", value: 2), (label: "Q2", value: 5), (label: "Q3", value: 8), (label: "Q4", value: 12)))
     ][
-      #metric("$144k", label: "Annual recurring revenue", variant: "hero", id: "mh")
+      #metric("$144k", label: "Annual recurring revenue", variant: "hero", id: metric-id)
     ]
   ]
+  #slide(title: "Stretched Hero Metric")[#hero-row(auto, "mbc", "mh")]
+  #slide(title: "Natural Hero Metric")[#hero-row(false, "natural-chart", "natural-hero")]
 ]
 "##;
     assert_clean(eq_doc, "stage161 equal-height cols and tuple grid");
@@ -741,17 +1002,24 @@ fn stage161_layer3_polish_regressions() {
         (m_top_offsets[0] - m_top_offsets[1]).abs() < 3.5,
         "expected 67% vs $12k metric numerals aligned within glyph ascent tolerance (3.5pt): {m_top_offsets:?}"
     );
-    let mh_box = find_c(3, "mh").bbox;
-    let mh_num = ext_eq.pages[3]
-        .texts
-        .iter()
-        .find(|t| t.text.trim() == "$144k")
-        .expect("missing stretched hero numeral $144k");
+    let numeral_offset = |page: usize, id: &str| {
+        let numeral = ext_eq.pages[page]
+            .texts
+            .iter()
+            .find(|t| t.text.trim() == "$144k")
+            .expect("missing hero numeral $144k");
+        numeral.bbox.y0 - find_c(page, id).bbox.y0
+    };
+    let natural_gap =
+        find_c(4, "natural-chart").bbox.height() - find_c(4, "natural-hero").bbox.height();
     assert!(
-        mh_num.bbox.y0 >= mh_box.y0 + 17.0 + 18.0,
-        "expected stretched hero metric numeral centered below top inset: card_y0={:.2}, numeral_y0={:.2}",
-        mh_box.y0,
-        mh_num.bbox.y0
+        natural_gap >= 36.0,
+        "fixture must trigger centering: {natural_gap} pt"
+    );
+    let displacement = numeral_offset(3, "mh") - numeral_offset(4, "natural-hero");
+    assert!(
+        (displacement - natural_gap / 2.0).abs() < 0.01,
+        "expected half the natural height gap ({natural_gap} pt), got {displacement} pt"
     );
 
     // 3. #table-clean(columns: auto) proportional sizing & mixed cell contents.
@@ -1066,5 +1334,110 @@ fn stage161_layer3_polish_regressions() {
         bottom.bbox.y0 > 350.0,
         "expected BOTTOMITEM pushed near slide bottom (> 350pt), got y0={:.1}",
         bottom.bbox.y0
+    );
+}
+
+#[test]
+fn stage16_fmt_num_bounded_precision_and_float_noise() {
+    let slope_repro = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter")[
+  #cols(
+    slopegraph(
+      unit: "ms",
+      items: (
+        (label: "Error rate", left: 1 / 300, right: 3),
+        (label: "b", left: 2, right: 1),
+      ),
+    ),
+    [b],
+  )
+]
+"##;
+    assert_clean(slope_repro, "R1-REG-1 slopegraph 1/300");
+    let comp_slope = compile_source(slope_repro, None).expect("compile slope_repro");
+    assert!(
+        comp_slope.warnings.is_empty(),
+        "slope_repro warnings: {:?}",
+        comp_slope.warnings
+    );
+    let ext_slope = extract_document(&comp_slope.document, Some(&comp_slope.main_source));
+    let slope_text: String = ext_slope
+        .pages
+        .iter()
+        .flat_map(|p| p.texts.iter().map(|t| t.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        slope_text.contains("0.00333"),
+        "expected rounded 0.00333 in slopegraph, got: {slope_text}"
+    );
+    assert!(
+        !slope_text.contains("0.00333333"),
+        "unexpected unbounded float precision in slopegraph: {slope_text}"
+    );
+
+    let noise_and_boundaries = r##"
+#import "@sculta/doc:0.1.0": *
+#doc-setup(format: "letter")[
+  #slopegraph(
+    unit: "ms",
+    items: (
+      (label: "Noise", left: 0.1 + 0.2 - 0.3, right: 0),
+      (label: "SmallPos", left: 0.004, right: 0.002),
+      (label: "SmallMid", left: 0.0049, right: 0.005),
+      (label: "SmallNeg", left: -0.004, right: 12.345),
+    ),
+  )
+  #small-multiples(
+    independent-scale: true,
+    unit: "ms",
+    panels: (
+      (title: "Tiny", items: ((label: "a", value: 0.004), (label: "b", value: 0.002))),
+      (title: "Noise", items: ((label: "z", value: 0.1 + 0.2 - 0.3),)),
+    ),
+  )
+]
+"##;
+    assert_clean(noise_and_boundaries, "R1-REG-1 float noise & boundaries");
+    let comp_nb = compile_source(noise_and_boundaries, None).expect("compile noise_and_boundaries");
+    assert!(
+        comp_nb.warnings.is_empty(),
+        "noise_and_boundaries warnings: {:?}",
+        comp_nb.warnings
+    );
+    let ext_nb = extract_document(&comp_nb.document, Some(&comp_nb.main_source));
+    let nb_text: String = ext_nb
+        .pages
+        .iter()
+        .flat_map(|p| p.texts.iter().map(|t| t.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for expected in [
+        "0.004",
+        "0.002",
+        "0.0049",
+        "0.01",
+        "\u{2212}0.004",
+        "12.35",
+        "0 ms",
+        "0 – 0.004 ms",
+    ] {
+        assert!(
+            nb_text.contains(expected),
+            "expected `{expected}` in rendered output, got: {nb_text}"
+        );
+    }
+    assert!(
+        nb_text.contains("Tiny 0 – 0.004 ms"),
+        "expected Tiny panel scale `0 – 0.004 ms`, got: {nb_text}"
+    );
+    assert!(
+        nb_text.contains("Noise 0 – 0 ms"),
+        "expected Noise panel scale collapsed to `0 – 0 ms`, got: {nb_text}"
+    );
+    assert!(
+        !nb_text.contains("0.0000000"),
+        "unexpected float noise printed: {nb_text}"
     );
 }

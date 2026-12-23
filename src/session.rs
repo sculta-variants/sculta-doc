@@ -1189,7 +1189,7 @@ pub fn topic_reference(topic: &str) -> Value {
             "workflow": "Write full doc -> eval(out:[\"output.pdf\",\"proof_grid.png\"],pages:\"grid\"). CLI eval is strict (--strict is a no-op). View proof_grid.png once; if ok=true, pages match, and clean, stop. Use targeted edits, not rewrites.",
             "quick_api": "Themes: slate-light,slate-dark,editorial-light,midnight-dark. doc-setup(format:,theme:,min_font:,body_font:,version:,status:,date:,footer:), doc-header, cover-slide, slide, section-page, cols, grid, stack, card(variant:\"panel\"|\"flat\"|\"hero\"), metric(val,label:,delta:,context-note:,denominator:,source:,sparkline:,variant:\"panel\"|\"hero\"|\"tufte\"), badge, bar-chart(items:,title:,unit:,max-val:,reference:,source:,n:,denominator:,variant:,min-sliver:), dot-interval, sparkline, slopegraph, small-multiples, timeline, callout, comparison, table-clean(headers:,rows:,align:,variant:\"minimal\"|\"boxed\"|\"tufte\",highlight-col:,num-cols:), figure-ref. Details: inspect(topic:\"primitives\").",
             "visual_craft": [
-                "#cols and #grid auto-match sibling #card/#metric/#callout/#bar-chart heights; keep #cover-slide highlight labels concise (<=5 words).",
+                "#cols and #grid try to match sibling panel heights when space permits. Keep #cover-slide highlight labels concise (<=5 words).",
                 "Fill 75-85% of 16:9 height w/ 2 balanced rows or a bottom #callout/#timeline anchor; avoid bare lower thirds.",
                 "#table-clean(columns:auto) sizes columns proportionally; use highlight-col, num-cols, and #badge(\"PASS\",tone:\"success\") for status cells.",
                 "Use #bar-chart(variant:\"tufte\"), #dot-interval, #slopegraph, #small-multiples, #sparkline for data; never raw unlabeled boxes. Dark: *_dark.svg."
@@ -1210,6 +1210,13 @@ pub fn topic_reference(topic: &str) -> Value {
         "primitives" => json!({
             "topic": "primitives",
             "import": "#import \"@sculta/doc:0.1.0\": *",
+            "notes": [
+                "comparison uses danger (red) on the left and success (green) on the right.",
+                "metric cards with hero and tufte variants are not guaranteed equal height.",
+                "sparkline accepts an array of numbers. An empty array draws a divider. A single value always draws a point.",
+                "For bar-chart and small-multiples, value must be nonnegative and pct must be between 0 and 1 inclusive. Use dot-interval for signed data.",
+                "small-multiples shares one scale by default. independent-scale: true ignores shared-max and labels each panel with its own range."
+            ],
             "primitives": [
                 "doc-setup(format: \"deck-16x9\"|\"deck-4x3\"|\"letter\"|\"a4\"|\"poster-a1\", theme: \"slate-light\"|\"slate-dark\"|\"editorial-light\"|\"midnight-dark\", min_font: auto, body_font: auto, safe_margin: auto, font: auto, version: none, status: \"draft\"|\"final\", date: none, single_sheet: auto, footer: none)[body]",
                 "doc-header(title:, subtitle:, kicker:, meta:, tag:, id:)",
@@ -1226,10 +1233,10 @@ pub fn topic_reference(topic: &str) -> Value {
                 "dot-interval(items: ((label:, value:, lo:, hi:, display:, tone:),), title:, unit:, min-val: auto, max-val: auto, zero-base: false, reference: none, source: none, n: none, variant: \"tufte\"|\"panel\", id:)",
                 "sparkline(values, width: 64pt, height: 14pt, tone: \"accent\", show-endpoints: true, show-band: none, label-last: none, id:)",
                 "slopegraph(items: ((label:, left:, right:, left-display:, right-display:, tone:),), left-label:, right-label:, title:, unit:, source: none, n: none, variant: \"tufte\"|\"panel\", id:)",
-                "small-multiples(panels: ((title:, items:),), columns: 2, title:, unit:, shared-max: auto, gutter: 14pt, source: none, n: none, variant: \"tufte\"|\"panel\", id:)",
+                "small-multiples(panels: ((title:, items:),), columns: 2, title:, unit:, shared-max: auto, independent-scale: false, gutter: 14pt, source: none, n: none, variant: \"tufte\"|\"panel\", id:)",
                 "timeline(items: ((date:, title:, detail:, tone:),), id:)",
                 "callout(tone: \"info\"|\"warn\"|\"danger\"|\"success\", title:, variant: \"panel\"|\"hero\", height: auto, id:)[body]",
-                "comparison(left-title:, right-title:, id:)[left][right]",
+                "comparison(left-title:, right-title:, equal-height: auto, id:)[left][right]",
                 "table-clean(columns: auto, headers: (), rows: (), align: auto, variant: \"minimal\"|\"boxed\"|\"tufte\", highlight-col: none, num-cols: (), id:)",
                 "figure-ref(path, caption:, fit: \"contain\", width: 100%, height: auto, frame: false, id:)"
             ]
@@ -1250,6 +1257,7 @@ pub fn topic_reference(topic: &str) -> Value {
         }),
         "layouts" => json!({
             "topic": "layouts",
+            "png_proof": "CLI --pages grid caps each tile's long edge at 900 px. With 2–4 Letter pages the two-column sheet tops out near 1438 px wide even with larger --size. Export a single page for more detail.",
             "formats": {
                 "deck-16x9": "960x540pt (margin 36pt, body 13.5pt, title 27pt, floor 11pt)",
                 "deck-4x3": "800x600pt (margin 36pt, body 13.5pt, title 25pt, floor 11pt)",
@@ -1264,9 +1272,9 @@ pub fn topic_reference(topic: &str) -> Value {
                 "OVERFLOW": "Error if text/image/shape exceeds page trim, safe margin, or owning container by > 0.5pt, or if a #slide/single-sheet poster spills past 1 physical page.",
                 "COLLISION": "Error if non-nested text-text, text-image, or text-stroke intersections exceed 1.0pt^2.",
                 "CONTRAST": "Error if WCAG 2.1 contrast falls below 4.5:1 (3.0:1 large/bold). Fast vector check on solid fills; lazy background raster 10th-percentile sampling over gradients, images, and partial overlaps.",
-                "TYPOGRAPHY": "Warning below format font floor (11pt deck, 8.5pt letter/a4, 14pt poster-a1), < 18% whitespace, empty trailing page, or literal \\$ escape before digits; error < 6pt.",
+                "TYPOGRAPHY": "Warning below format font floor (11pt deck, 8.5pt letter/a4, 14pt poster-a1), < 18% whitespace, empty trailing page, or literal \\$ escape before digits; error < 6pt. Embedded SVG text on Letter must render at 6.3 pt or larger.",
                 "ALIGNMENT": "Warning if same-width stacked or side-by-side sibling containers exhibit 1.0..5.0pt edge jitter.",
-                "ASSET_INTEGRITY": "Error on aspect distortion > 2%, effective DPI < 48, malformed .sculta-meta.json, or root escape; warning on low DPI or theme clash.",
+                "ASSET_INTEGRITY": "Error on aspect distortion > 2%, effective DPI < 48, malformed .sculta-meta.json, or root escape; warning on low DPI or a relative luminance difference > 0.65 between the sidecar background and document surface.",
                 "REPRODUCIBILITY": "Error if status=\"final\" lacks version/date or if a finalized version's source/assets mutated without a version bump."
             }
         }),
@@ -1274,6 +1282,8 @@ pub fn topic_reference(topic: &str) -> Value {
             "topic": "sidecars",
             "schema_version": sculta_core::meta::SCHEMA_VERSION,
             "suffix": sculta_core::meta::SIDECAR_SUFFIX,
+            "letter_svg": "At the default 516 pt content width, a 9.4-unit minimum font allows a viewBox about 770 units wide. Keep the smallest SVG text at or above 6.3 pt after scaling. Narrower embeds need larger labels.",
+            "theme": "ASSET_INTEGRITY warns when palette_tokens.background differs from the document surface by more than 0.65 in relative luminance. Match dark or blueprint assets to dark themes and light assets to light themes.",
             "behavior": "Option A cross-tool handoff: #figure-ref inspects <asset>.sculta-meta.json for bounds, intrinsic_px, and palette_tokens; exports emit <artifact>.sculta-meta.json with document_version provenance and selected-page coordinates."
         }),
         "versioning" => json!({
